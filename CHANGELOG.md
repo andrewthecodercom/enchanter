@@ -5,6 +5,52 @@ All notable changes to enchanter are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Security hardening, web lifecycle fixes, and memory data-loss fixes from the
+2026-12-27 code review.
+
+### Added
+- `security.trusted_providers` gates project-overlay providers (global config
+  only); trusted overlay providers must declare an explicit `base_url`.
+- Web Host/Origin/`Sec-Fetch-Site` validation on all routes; non-loopback
+  binds now refuse to start without a non-empty web auth token.
+- Web status payloads include a `busy` field; approval responses are validated
+  against the currently pending `approval_id`.
+- Web SSE streams report broadcast lag as an error event instead of silently
+  dropping events.
+
+### Changed
+- Landlock sandbox requires Landlock ABI V9 (`ResolveUnix`) and full
+  enforcement; pathname Unix-domain socket connects are denied.
+- Overlay providers never inherit global API keys/headers or expand `${VAR}`;
+  untrusted overlay providers and MCP servers are skipped with a warning.
+- Web session lifecycle uses one atomic `SessionState`; `/api/stop` keeps the
+  server busy until cleanup, failed rebuilds recover, and memory/kstore/model
+  snapshots stay synchronized across turns, stops, and resumes.
+- Memory summarization preserves entries on empty summarizer responses, keeps
+  oversized entries unsummarized, and never silently drops entries below the
+  summarization threshold; memory remove/replace reject empty inputs and work
+  on project-overlay entries.
+- Web UI preserves error/usage status on stream end, restores rejected
+  prompts, removes undone rows, locks UI during resume, and escapes quotes.
+
+### Fixed
+- Web session resume no longer returns 409 when idle; approval cards no longer
+  report success for failed requests.
+- `write_file`/`edit_file` reject symlink-parent and dangling-symlink escapes;
+  `search_files` validates `file_glob` and skips symlinks outside allowed paths.
+- Project overlay discovery no longer treats the global `~/.enchanter` as an
+  overlay; saving after an overlay override preserves the shadowed global
+  knowledge entry.
+- Final assistant responses are persisted to both the session JSONL and live
+  history.
+- Tool approvals correlate decisions by a unique `approval_id`; stale or
+  mismatched responses are ignored.
+- Web UI approval false-success and error/usage status clearing fixed.
+- README/CHANGELOG claims for replay, daemon streaming, REPL commands, and
+  sandbox capabilities corrected to match the implementation.
+
 ## [0.8.0] - 2026-09-14
 
 Web UI, setup wizard, token usage tracking, cross-platform prebuilt
@@ -14,25 +60,24 @@ binaries, and the security hardening pass.
 - **Web UI** — `enchanter serve` starts a local web interface (default `http://127.0.0.1:3005`) with streaming responses, tool-call visibility in a side panel, model switching, session resume/rename, and token/context display. Replaces the ratatui TUI.
 - **First-run setup wizard** — `enchanter` offers an interactive setup when no model/key is configured (provider presets, masked API key entry, guided config). `enchanter config --edit` and `enchanter config --set key=value` for non-interactive editing.
 - **Token usage tracking** — provider-reported usage captured per turn and modeled session-total; shown in the REPL status bar, `/ctx`, `/cost`, and the web UI. Falls back to character-based estimation when providers omit usage.
-- **Model info** — `enchanter models` queries the active provider for its real model list and context windows; `context_window` config field overrides the built-in table.
+- **Model info** — provider `/models` endpoints are queried best-effort for context-window sizes (falling back to the built-in table); the `context_window` config field overrides both.
 - **Session titles** — sessions get auto-derived titles (first user message); rename via web UI or API.
 - **Prebuilt binaries** — GitHub Actions release workflow builds native binaries for Linux, macOS, and Windows on x86_64 and arm64, attached to the release.
 - **Tool side panel** — web UI shows tool calls (arguments + results) in a left-hand panel instead of inline with the conversation.
 - **Tool approval mode** — `security.require_tool_approval: true` asks the user before running dangerous tools (`exec_command`, `write_file`, `edit_file`, `memory`, `knowledge`, and all MCP tools). REPL prompts y/N; web UI renders Approve/Reject cards. Read-only tools are exempt. Fail-closed: no approval channel, timeout, or rejection denies the call.
 - **Optional web UI token auth** — `enchanter serve --token <TOKEN>` (or `web.auth_token` in config) requires `Authorization: Bearer` on all `/api/*` routes. SSE endpoints also accept `?token=`. Loopback-only default unchanged when no token is set.
-- **API retry/backoff** — transient failures (429, 5xx, connect/read timeouts) retry with exponential backoff plus jitter, honoring `Retry-After`. Configurable via `agent.retry` (`max_attempts`, `base_delay_ms`, `max_delay_ms`). 4xx client errors are never retried.
+- **API retry/backoff** — transient failures (429, 5xx, connect/read timeouts) retry with exponential backoff plus jitter, honoring numeric `Retry-After` values (capped by `max_delay_ms`). Configurable via `agent.retry` (`max_attempts`, `base_delay_ms`, `max_delay_ms`). 4xx client errors are never retried.
 - **`docs/security.md`** — full threat-model page: Landlock scope and limits, non-Linux fallback semantics, approval mode, web auth, secrets handling, prompt-injection hardening, timeouts, token estimation.
 
 ### Changed
 - Switched default web port to 3005 (`enchanter serve --port` to override).
 - REPL status bar hardened to avoid fighting terminal input echo (scrolls as a regular line).
-- `exec_command` timeout (30s) now kills the child's **process group** on Unix so `sh -c` cannot orphan background children. Timeout value is a named constant.
+- `exec_command` timeout is now a named constant (30s) and kills the child process on timeout. Process-group cleanup for background children is still pending.
 - `security.require_tool_approval` field added (default `false` — no behavior change).
 
 ### Security
 - Human-in-the-loop gate for dangerous tools (opt-in).
 - Optional shared-secret auth for the web UI (loopback default unchanged).
-- Process-group cleanup on exec timeout.
 
 ### Removed
 - TUI mode (`--tui`, ratatui/crossterm) — superseded by the web UI.
@@ -185,13 +230,13 @@ a round of critical-bug fixes and cleanup.
 
 ---
 
-[Unreleased]: https://github.com/andrewthecodertx/enchanter/compare/v0.8.0...HEAD
-[0.8.0]: https://github.com/andrewthecodertx/enchanter/compare/v0.9.1...v0.8.0
-[0.9.1]: https://github.com/andrewthecodertx/enchanter/compare/v0.4.3...v0.9.1
-[0.4.3]: https://github.com/andrewthecodertx/enchanter/compare/v0.4.2...v0.4.3
-[0.4.2]: https://github.com/andrewthecodertx/enchanter/compare/v0.4.1...v0.4.2
-[0.4.1]: https://github.com/andrewthecodertx/enchanter/compare/v0.3.0...v0.4.1
-[0.3.0]: https://github.com/andrewthecodertx/enchanter/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/andrewthecodertx/enchanter/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/andrewthecodertx/enchanter/compare/v0.0.1...v0.1.0
-[0.0.1]: https://github.com/andrewthecodertx/enchanter/releases/tag/v0.0.1
+[Unreleased]: https://github.com/andrewthecodercom/enchanter/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/andrewthecodercom/enchanter/compare/v0.9.1...v0.8.0
+[0.9.1]: https://github.com/andrewthecodercom/enchanter/compare/v0.4.3...v0.9.1
+[0.4.3]: https://github.com/andrewthecodercom/enchanter/compare/v0.4.2...v0.4.3
+[0.4.2]: https://github.com/andrewthecodercom/enchanter/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/andrewthecodercom/enchanter/compare/v0.3.0...v0.4.1
+[0.3.0]: https://github.com/andrewthecodercom/enchanter/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/andrewthecodercom/enchanter/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/andrewthecodercom/enchanter/compare/v0.0.1...v0.1.0
+[0.0.1]: https://github.com/andrewthecodercom/enchanter/releases/tag/v0.0.1

@@ -4,7 +4,7 @@ A focused AI agent harness. Single Rust binary, any OpenAI-compatible provider, 
 
 Reads your SOUL, loads your memory, finds your skills, talks to your model. Nothing more.
 
-**[Full documentation →](https://andrewthecoder.com/projects/enchanter)** · **[Changelog](CHANGELOG.md)** · **Latest release: [v0.8.0](https://github.com/andrewthecodertx/enchanter/releases)**
+**[Full documentation →](https://andrewthecoder.com/projects/enchanter)** · **[Changelog](CHANGELOG.md)** · **Latest release: [v0.8.0](https://github.com/andrewthecodercom/enchanter/releases)**
 
 ## Setup
 
@@ -85,7 +85,7 @@ Then in the REPL:
 From source (Linux/macOS):
 
 ```bash
-git clone https://github.com/andrewthecodertx/enchanter.git
+git clone https://github.com/andrewthecodercom/enchanter.git
 cd enchanter
 make install
 ```
@@ -95,7 +95,7 @@ This builds a release binary and installs it to `~/.local/bin/enchanter`.
 From source (Windows):
 
 ```bash
-git clone https://github.com/andrewthecodertx/enchanter.git
+git clone https://github.com/andrewthecodercom/enchanter.git
 cd enchanter
 cargo build --release
 ```
@@ -105,7 +105,7 @@ The binary will be at `target\release\enchanter.exe`. Copy it anywhere on your `
 ### Prebuilt binaries
 
 Drop-in binaries for Linux (x86_64, arm64), macOS (x86_64, arm64), and Windows
-(x86_64, arm64) are attached to every [GitHub Release](https://github.com/andrewthecodertx/enchanter/releases).
+(x86_64, arm64) are attached to every [GitHub Release](https://github.com/andrewthecodercom/enchanter/releases).
 Download the one for your platform, put it on your `PATH`, and run:
 
 ```bash
@@ -140,11 +140,8 @@ enchanter --no-stream -p "Summarize this"
 # Disable all tools (built-in + MCP)
 enchanter --no-tools -p "What is 2+2?"
 
-# Record the session to a JSONL file
-enchanter --record session.jsonl
-
-# Record with additional field redaction
-enchanter --record session.jsonl --record-redact
+# Record a session to a JSONL file (see Recording and replay below)
+enchanter --record session.jsonl -p "Explain Rust ownership"
 ```
 
 ### Inside the REPL
@@ -159,15 +156,15 @@ enchanter --record session.jsonl --record-redact
 | `/skills`          | List discovered skills                               |
 | `/tools`           | List all available tools                             |
 | `/model <name>`    | Switch model or named provider                       |
-| `/prompt`          | Show full system prompt                              |
-| `/prompt budget`   | Show token/character budget per prompt layer           |
 | `/retry`           | Re-send the last user message                         |
 | `/undo`            | Remove last exchange from history                     |
 | `/config`           | Show resolved configuration (includes context usage)  |
 | `/cost`            | Show estimated token cost for the session             |
-| `/models`          | Query the active provider for its real model list      |
 | `/sessions`        | List session history                                  |
 | `/exit`, `/quit`, `/bye` | Quit (also Ctrl+D for clean exit)             |
+
+To inspect the system prompt or its per-layer token budget, use the CLI:
+`enchanter prompt` and `enchanter prompt --budget`.
 
 ## Prompt inspection
 
@@ -185,26 +182,26 @@ The budget view shows approximate token counts per layer (using a chars÷4 heuri
 
 ## Recording and replay
 
-Record a full session to JSONL for debugging, reproducibility, or model comparison:
+`--record <file>` writes a JSONL audit recording. In one-shot `-p` mode it
+records a versioned event stream with sequence numbers and timestamps:
+config snapshot, prompt-layer hashes, and user/assistant messages.
 
 ```bash
-# Record a session
+# Record a one-shot session
 enchanter --record session.jsonl -p "Explain Rust ownership"
 
-# Replay a recorded session
+# Inspect a recording
 enchanter replay session.jsonl
-
-# Replay with a different model
-enchanter replay session.jsonl --swap-model gpt-4
-
-# Replay in exact mode (error if model doesn't match)
-enchanter replay session.jsonl --exact
-
-# Replay with stubbed tools (deterministic, no live tool calls)
-enchanter replay session.jsonl --tools stubbed
 ```
 
-Recordings include schema version, monotonic sequence numbers, timestamps, config snapshots (with API keys redacted), prompt layer hashes, messages, tool calls, and model changes. API keys and auth tokens are never included in recordings by default.
+`--swap-model`, `--exact`, and `--tools` are accepted by `enchanter replay`
+for forward compatibility, but replay is currently a viewer: it prints the
+recorded events and does not re-execute the model or tools.
+
+Redaction is best-effort (common key/token formats); API keys and auth tokens
+should not be assumed to be reliably removed. `--record-redact` is reserved
+and currently does not add extra redaction beyond the built-in pass. Full
+interactive-session recording and deterministic replay are not yet implemented.
 
 ## Platform support
 
@@ -251,8 +248,9 @@ mode (current behavior). Use `--no-daemon` to skip the daemon entirely:
 enchanter --no-daemon -p "quick question"
 ```
 
-The daemon streams responses as JSONL events over the Unix socket, so you
-still see content tokens as they arrive — not just a final blob of text.
+The daemon communicates with clients as JSONL events over the Unix socket.
+Turns are currently buffered and relayed when complete; incremental token
+streaming through the daemon is not yet implemented.
 
 ## Web UI
 
@@ -295,7 +293,7 @@ enchanter prompt        # Show assembled system prompt
 enchanter prompt --budget  # Show token/character budget per layer
 enchanter sessions      # List session history
 enchanter sessions <id> # Show a specific session
-enchanter replay <file.jsonl>  # Replay a recorded session
+enchanter replay <file.jsonl>  # Inspect a recorded session
 enchanter daemon status # Show daemon status (model, MCP, uptime)
 enchanter init          # Scaffold .enchanter/ overlay in current directory
 ```
@@ -313,7 +311,10 @@ When you exit the REPL with `/exit`, `/quit`, `/bye`, or Ctrl+D, Enchanter gener
 
 ### Session history
 
-Every conversation is automatically saved to `~/.enchanter/sessions/` as a JSONL file. Each session gets a unique ID, and every message (user, assistant, tool calls, tool results) is recorded turn-by-turn. The format is crash-safe — if the process dies mid-session, the file contains everything written up to that point.
+Every conversation is appended to `~/.enchanter/sessions/` as a JSONL file.
+Each session gets a unique ID, and messages (user, assistant, tool calls, tool
+results) are recorded turn-by-turn. The file is append-only; a crash or
+interruption mid-write can leave a partial final line.
 
 List recent sessions:
 
@@ -327,9 +328,8 @@ View a specific session:
 enchanter sessions <id>
 ```
 
-Inside the REPL, use `/sessions` to list session history.
-
-Sessions are also used internally for crash recovery and will power upcoming features like session branching and replay.
+Inside the REPL, use `/sessions` to list session history. Sessions can be
+resumed with `--resume <id>` in the CLI or from the web UI.
 
 ## Knowledge store
 
@@ -351,11 +351,11 @@ Five categories are supported:
 - **decision** — architectural or design decisions
 - **fact** — general facts that don't fit other categories
 
-The store lives at `~/.enchanter/knowledge/kstore.json` and is human-readable, git-friendly, and portable. It persists to disk on every write (store, forget) so crashes don't lose data.
+The store lives at `~/.enchanter/knowledge/kstore.json` and is human-readable, git-friendly, and portable. It writes to disk on every store/forget operation.
 
 ### Project-level knowledge
 
-When you run enchanter inside a project with a `.enchanter/` directory, project-level knowledge is merged on top of the global store. Project entries override global entries with the same key.
+When you run enchanter inside a project with a `.enchanter/` directory, project-level knowledge is merged on top of the global store for that session. Project entries override global entries with the same key without modifying the global `kstore.json`; saving preserves any global entry hidden by an overlay override.
 
 Place a `kstore.json` in your project's `.enchanter/knowledge/` directory:
 
@@ -380,14 +380,15 @@ The system prompt is built in layers:
 6. **VOLATILE** — memory entries, user profile
 7. **SESSION** — timestamp
 
-Each layer can be inspected via `/prompt budget`.
+Each layer can be inspected with `enchanter prompt --budget`.
 
 Memory uses the same `§`-delimited format as Hermes Agent. Skills use the
 same SKILL.md format (agentskills.io). If you're coming from Hermes, just
 copy or symlink your data — the structure matches.
 
-Sessions are saved as JSONL files in `~/.enchanter/sessions/`. Each conversation
-turn is appended atomically, so the file is safe against crashes.
+Sessions are saved as JSONL files in `~/.enchanter/sessions/`. Each
+conversation turn is appended as records; a crash can leave a partial final
+line.
 
 ## MCP servers
 
@@ -428,19 +429,33 @@ therefore only add MCP servers that your global config explicitly trusts:
 security:
   trusted_mcp_servers:
     - my-project-server   # allow THIS project-defined server to start
+  trusted_providers:
+    - my-project-provider # allow THIS project-defined provider to be used
 ```
 
-Untrusted project servers are skipped with a loud warning naming the server
-and the key to add. The trust list can only ever be set in global config —
-project overlays cannot extend it.
+Untrusted project MCP servers and providers are skipped with a loud warning
+naming the entry and the key to add. The trust lists can only ever be set in
+global config — project overlays cannot extend them. Overlay providers must
+declare an explicit `base_url` and never inherit global API keys, headers, or
+`${VAR}` expansion.
+
+Project overlays can also supply `.enchanter/SOUL.md`, `memories/`,
+`knowledge/`, and `skills/`; these are loaded automatically from the current
+project tree, so treat `.enchanter/` in untrusted repositories with care.
 
 ## Security sandbox
 
 On Linux, Enchanter confines `exec_command` (shell execution) using Landlock,
-a kernel-level LSM that restricts file access to an allowlist. The sandboxed
-shell can only read/write within `allowed_paths` and read/execute system
-directories (`/usr`, `/bin`, `/lib`, etc.). Write access to system dirs is
-denied.
+a kernel-level LSM that restricts file access to an allowlist and denies
+connecting to pathname Unix-domain sockets. The sandboxed shell can only
+read/write within `allowed_paths` and read/execute system directories
+(`/usr`, `/bin`, `/lib`, etc.). Write access to system dirs is denied.
+
+The sandbox requires Landlock ABI V9 (`ResolveUnix`) and full enforcement. On
+kernels without that ABI (or non-Linux systems), `exec_command` fails closed
+unless `security.allow_unsandboxed_exec` is set to `true`. TCP egress and
+abstract Unix sockets are not restricted by Landlock; see
+[docs/security.md](docs/security.md).
 
 Configure it in `config.yaml`:
 
@@ -451,8 +466,8 @@ security:
     - ~/Projects
     - /tmp
   # On Linux, exec_command runs under Landlock by default. If the kernel
-  # can't enforce it (old kernel, non-Linux), exec_command refuses to run.
-  # Set this true as an escape hatch (use with care).
+  # can't enforce the sandbox, exec_command refuses to run. Set this true as
+  # an escape hatch (use with care).
   allow_unsandboxed_exec: false
 ```
 
@@ -462,7 +477,8 @@ to run. Set it to `true` to allow unsandboxed shell execution — understand
 that this means the LLM can run any command your user can.
 
 File tools (`read_file`, `write_file`, `edit_file`, `search_files`,
-`list_directory`) always check `allowed_paths` regardless of platform.
+`list_directory`) always check `allowed_paths` regardless of platform and
+reject symlink escapes and `..` traversal.
 
 For a full threat model — what Landlock covers, what it does not, and the
 prompt-injection picture — see [docs/security.md](docs/security.md).
@@ -479,13 +495,16 @@ security:
 With this set, `exec_command`, `write_file`, `edit_file`, `memory`,
 `knowledge`, and every MCP tool pause and ask before running. Read-only
 tools (`read_file`, `search_files`, `list_directory`) run freely. The REPL
-prompts `y/N`; the web UI shows Approve/Reject cards. Calls are rejected
-(fail-closed) if no approval channel is connected.
+prompts `y/N`; the web UI shows Approve/Reject cards. Decisions are
+correlated with the specific pending request by `approval_id`; calls are
+rejected (fail-closed) if no approval channel is connected (for example,
+daemon-driven sessions).
 
 ### Web UI auth
 
-`enchanter serve` binds `127.0.0.1` by default. To require a bearer token
-(e.g. on a shared machine):
+`enchanter serve` binds `127.0.0.1` by default. Binding a non-loopback host
+requires a non-empty token (the server refuses to start otherwise). To require
+a bearer token:
 
 ```bash
 enchanter serve --token "$(openssl rand -hex 32)"
@@ -495,7 +514,13 @@ enchanter serve --token "$(openssl rand -hex 32)"
 ```
 
 When set, every `/api/*` route needs `Authorization: Bearer <token>`. The
-frontend stores the token in `localStorage` (use the 🔑 button to set it).
+streaming chat/retry/resume endpoints also accept `?token=` as a fallback for
+clients that cannot set headers (be aware the token then appears in request
+URLs/logs). The frontend stores the token in `localStorage` (use the 🔑 button
+to set it).
+
+The web server also validates `Host`, `Origin`, and `Sec-Fetch-Site` headers
+on every request to protect against DNS rebinding and cross-site requests.
 
 ## Agent configuration
 
@@ -507,8 +532,8 @@ agent:
   max_turns: 150           # Max agent loop turns (0 = unlimited, default: 150)
   summarize_on_exit: true  # Generate session summary on clean exit (default: true)
   memory:
-    max_entries: 50         # Max memory entries loaded into prompt (default: 50)
-    summarize_threshold: 40 # Summarize older entries when count exceeds this (default: 40)
+    max_entries: 50         # Target max memory entries kept after summarization (default: 50)
+    summarize_threshold: 40 # Summarize once count exceeds max(max_entries, this) (default: 40)
   context:                            # Rolling conversation context (long sessions)
     max_tokens: 96000      # Compact older turns when estimated tokens exceed this
     keep_last_turns: 20    # Always keep this many recent messages verbatim
@@ -521,6 +546,12 @@ agent:
 `max_turns` sets a hard limit on how many agent loop iterations (model calls)
 can occur in a single session. When the limit is approached, a soft-limit
 nudge reminds the agent to wrap up. Set to `0` for unlimited. Default is 150.
+
+Memory entries are never dropped silently. At startup, once the entry count
+exceeds `max(max_entries, summarize_threshold)`, the oldest overflow is
+summarized via the model and trimmed toward `max_entries`; entries too large
+to summarize are kept intact, and an empty summarizer response leaves memory
+unchanged. `memory remove`/`replace` reject empty search strings.
 
 The `context` block controls rolling compaction for long sessions. When the
 estimated token count exceeds `max_tokens` (estimated at chars÷4), older
