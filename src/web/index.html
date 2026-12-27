@@ -318,6 +318,8 @@
   const sessionSel = $("sessionSel");
 
   let busy = false;
+  let streamError = null;
+  let streamUsageStatus = "";
   let lastUser = "";
   let streamRow = null; // { row, text, cursor } for the active assistant stream
   let lastResources = ""; // serialized /api/resources payload for flicker-free re-render
@@ -366,7 +368,7 @@
   }
 
   function esc(s) {
-    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
   function fmtTokens(n) {
@@ -527,21 +529,26 @@
       })
         .then((r) => {
           if (isUnauthorized(r)) { handleUnauthorized(); throw new Error("unauthorized"); }
-          return r.json().catch(() => ({}));
+          return r.text().then((t) => {
+            let j = {};
+            try { j = JSON.parse(t); } catch (e) { j = { error: t.trim() }; }
+            if (!r.ok || !j.ok) throw new Error(j.error || (r.ok ? "failed" : "HTTP " + r.status));
+            return j;
+          });
         })
         .then((j) => {
           if (approve) approveBtn.textContent = "Approved";
           else rejectBtn.textContent = "Rejected";
-          if (!j.ok) setStatus("approval: " + (j.error || "failed"), "error");
+          setStatus("", "");
         })
-        .catch(() => {
+        .catch((e) => {
           // The decision never reached the server — don't claim it did.
           // Re-enable so the user can retry (the agent is still waiting).
           approveBtn.disabled = false;
           rejectBtn.disabled = false;
           approveBtn.textContent = "Approve";
           rejectBtn.textContent = "Reject";
-          setStatus("approval request failed — decision NOT delivered, retry", "error");
+          setStatus("approval failed — decision NOT delivered: " + ((e && e.message) || String(e)), "error");
         });
     };
 
@@ -556,11 +563,15 @@
   }
 
   // ── SSE streaming ──
-  function startStream(url, body) {
+  function startStream(url, body, opts) {
+    opts = opts || {};
+    streamError = null;
+    streamUsageStatus = "";
     busy = true;
     setInputLocked(true);
     streamRow = null;
     setStatus("streaming…", "busy");
+    let accepted = false;
 
     fetch(url, {
       method: "POST",
@@ -570,11 +581,14 @@
       .then((resp) => {
         if (!resp.ok) {
           if (isUnauthorized(resp)) { handleUnauthorized(); throw new Error("unauthorized"); }
-          return resp.json().then((j) => {
-            throw new Error(j.error || ("HTTP " + resp.status));
+          return resp.text().then((t) => {
+            let msg = "";
+            try { const j = JSON.parse(t); msg = (j && j.error) || ""; } catch (e) { msg = t.trim(); }
+            throw new Error(msg || ("HTTP " + resp.status));
           });
         }
         if (!resp.body) throw new Error("no response body");
+        accepted = true;
         const reader = resp.body.getReader();
         const decoder = new TextDecoder();
         let buf = "";
@@ -595,7 +609,9 @@
         return pump();
       })
       .catch((err) => {
-        setStatus("error: " + err.message, "error");
+        streamError = (err && err.message) || String(err);
+        setStatus("error: " + streamError, "error");
+        if (!accepted && opts.onRejected) opts.onRejected();
         finish();
       });
   }
@@ -621,10 +637,12 @@
         note("compacted " + ev.removed_messages + " earlier messages (~" + ev.budget_tokens + " tokens)");
         break;
       case "usage":
-        setStatus("done · in " + fmtTokens(ev.prompt_tokens) + " · out " + fmtTokens(ev.completion_tokens) + " · ctx " + fmtTokens(ev.estimated_context_tokens) + (ev.context_budget != null ? "/" + fmtTokens(ev.context_budget) : ""), "");
+        streamUsageStatus = "done · in " + fmtTokens(ev.prompt_tokens) + " · out " + fmtTokens(ev.completion_tokens) + " · ctx " + fmtTokens(ev.estimated_context_tokens) + (ev.context_budget != null ? "/" + fmtTokens(ev.context_budget) : "");
+        setStatus(streamUsageStatus, "");
         break;
       case "error":
-        setStatus("error: " + ev.message, "error");
+        streamError = ev.message || "unknown error";
+        setStatus("error: " + streamError, "error");
         break;
       case "done":
         finish();
@@ -645,7 +663,9 @@
       streamRow = null;
     }
     setInputLocked(false);
-    setStatus("");
+    if (streamError) setStatus("error: " + streamError, "error");
+    else if (streamUsageStatus) setStatus(streamUsageStatus, "");
+    else setStatus("");
     pollStatus();
     loadSessions();
     loadResources();
@@ -656,10 +676,15 @@
     const prompt = inputEl.value.trim();
     if (!prompt || busy) return;
     lastUser = prompt;
-    addRow("user", esc(prompt));
+    const row = addRow("user", esc(prompt));
     inputEl.value = "";
     setInputLocked(true);
-    startStream("/api/chat", { prompt });
+    startStream("/api/chat", { prompt }, {
+      onRejected: () => {
+        if (row && row.parentNode) row.remove();
+        if (!inputEl.value) inputEl.value = prompt;
+      },
+    });
   }
 
   function retry() {
@@ -667,6 +692,15 @@
     if (!lastUser) { setStatus("nothing to retry", "error"); return; }
     addRow("user", esc(lastUser) + ' <span class="note">(retry)</span>');
     startStream("/api/chat/retry", {});
+  }
+
+  function removeLastExchange() {
+    const rows = Array.from(messagesEl.querySelectorAll(".row"));
+    let idx = -1;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].querySelector(".who.user")) { idx = i; break; }
+    }
+    if (idx >= 0) rows.slice(idx).forEach((r) => r.remove());
   }
 
   function undo() {
@@ -677,8 +711,13 @@
         return r.json();
       })
       .then((j) => {
-        if (j.ok) pollStatus();
-        else setStatus("undo: " + (j.error || "failed"), "error");
+        if (j.ok) {
+          removeLastExchange();
+          lastUser = "";
+          pollStatus();
+        } else {
+          setStatus("undo: " + (j.error || "failed"), "error");
+        }
       })
       .catch((e) => setStatus("undo: " + e.message, "error"));
   }
@@ -727,6 +766,9 @@
 
   function resumeSession(id) {
     if (busy || !id) return;
+    busy = true;
+    setInputLocked(true);
+    setStatus("resuming…", "busy");
     fetch("/api/chat/resume", {
       method: "POST",
       headers: headersWithAuth({ "Content-Type": "application/json" }),
@@ -734,10 +776,16 @@
     })
       .then((r) => {
         if (isUnauthorized(r)) { handleUnauthorized(); throw new Error("unauthorized"); }
-        return r.json();
+        return r.text().then((t) => {
+          let j = {};
+          try { j = JSON.parse(t); } catch (e) { j = { error: t.trim() }; }
+          if (!r.ok || !j.ok) throw new Error(j.error || (r.ok ? "failed" : "HTTP " + r.status));
+          return j;
+        });
       })
       .then((j) => {
-        if (!j.ok) { setStatus("resume: " + (j.error || "failed"), "error"); return; }
+        busy = false;
+        setInputLocked(false);
         messagesEl.innerHTML = "";
         toolListEl.innerHTML = '<div class="empty">no tool calls yet</div>';
         (j.history || []).forEach((m) => {
@@ -746,11 +794,16 @@
           addRow(m.role, esc(m.content || ""));
         });
         note("resumed session " + id + " · new turns will be appended");
+        setStatus("", "");
         renderStatus(j.status || {});
         pollStatus();
         loadResources();
       })
-      .catch((e) => setStatus("resume: " + e.message, "error"));
+      .catch((e) => {
+        busy = false;
+        setInputLocked(false);
+        setStatus("resume: " + ((e && e.message) || String(e)), "error");
+      });
   }
 
   // ── polling ──

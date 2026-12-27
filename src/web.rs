@@ -26,6 +26,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
 use axum::Json;
 use axum::Router;
@@ -47,37 +48,61 @@ use crate::skills::SkillsIndex;
 use crate::soul::Soul;
 
 /// Shared server state. The agent is `Option` so a turn can be taken out of
-/// the mutex, run to completion, and be restored — the REPL's pattern. During
-/// a turn the agent lock is held by the streaming task; read-only endpoints
-/// fall back to the cached snapshot so the UI's status poll never blocks.
+/// the mutex, run to completion, and be restored — the REPL's pattern. All
+/// turn-lifecycle fields live in one `SessionState` guarded by one mutex, so
+/// busy/agent/abort/approval transitions are atomic. Read-only endpoints fall
+/// back to the cached snapshot so the UI's status poll never blocks.
 struct WebState {
     config: Config,
     soul: Soul,
-    memory: MemoryStore,
-    kstore: KnowledgeStore,
+    memory: Mutex<MemoryStore>,
+    kstore: Mutex<KnowledgeStore>,
     skills: SkillsIndex,
-    resolved: ResolvedModel,
-    agent: Mutex<Option<AgentSession>>,
-    /// Abort signal for the in-flight turn, if any. `Some` also marks the
-    /// server as busy so concurrent /api/chat calls get a 409.
-    abort: Mutex<Option<oneshot::Sender<()>>>,
+    resolved: Mutex<ResolvedModel>,
+    session: Mutex<SessionState>,
     /// Last computed status snapshot, for endpoints that can't take the lock
     /// while a turn is streaming.
     snapshot: Mutex<Value>,
     /// Cached skills + MCP summaries, for /api/resources when the agent lock
     /// is held by a streaming turn.
     resources: Mutex<Value>,
-    /// Tool-approval channel for the in-flight turn, if any. `Some` while a
-    /// turn is running with `security.require_tool_approval` enabled; the
-    /// agent task holds the receiving end and POST /api/tool/approve sends
-    /// decisions here. The agent correlates each decision by `approval_id`,
-    /// ignoring stale or duplicate replies.
-    approval_tx: Mutex<Option<mpsc::UnboundedSender<ApprovalDecision>>>,
     /// Optional shared secret for /api/* routes (`Authorization: Bearer`).
     /// Immutable after construction; None/Some("") = auth disabled.
     auth_token: Option<String>,
     /// Host passed to `enchanter serve --host` (used by Host/Origin checks).
     bind_host: String,
+}
+
+/// Turn lifecycle for the single in-process session.
+struct SessionState {
+    agent: Option<AgentSession>,
+    busy: bool,
+    abort: Option<oneshot::Sender<()>>,
+    /// Tool-approval channel for the in-flight turn, if any. `Some` while a
+    /// turn is running with `security.require_tool_approval` enabled; the
+    /// agent task holds the receiving end and POST /api/tool/approve sends
+    /// decisions here. The agent correlates each decision by `approval_id`,
+    /// ignoring stale or duplicate replies.
+    approval_tx: Option<mpsc::UnboundedSender<ApprovalDecision>>,
+    /// `approval_id` of the tool approval currently awaited, if any.
+    pending_approval: Option<String>,
+}
+
+impl SessionState {
+    fn idle_agent_mut(&mut self) -> Result<&mut AgentSession, WebError> {
+        if self.busy {
+            return Err(WebError::new(
+                StatusCode::CONFLICT,
+                "a conversation is already in flight",
+            ));
+        }
+        self.agent.as_mut().ok_or_else(|| {
+            WebError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "agent unavailable — retry or restart the server",
+            )
+        })
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -241,15 +266,19 @@ pub async fn serve(
     let state = Arc::new(WebState {
         config,
         soul,
-        memory,
-        kstore,
+        memory: Mutex::new(memory),
+        kstore: Mutex::new(kstore),
         skills,
-        resolved,
-        agent: Mutex::new(Some(agent)),
-        abort: Mutex::new(None),
+        resolved: Mutex::new(resolved),
+        session: Mutex::new(SessionState {
+            agent: Some(agent),
+            busy: false,
+            abort: None,
+            approval_tx: None,
+            pending_approval: None,
+        }),
         snapshot: Mutex::new(Value::Null),
         resources: Mutex::new(json!({ "skills": skills_json, "mcp": [] })),
-        approval_tx: Mutex::new(None),
         auth_token,
         bind_host: host.clone(),
     });
@@ -454,18 +483,30 @@ async fn api_status(
     headers: HeaderMap,
 ) -> Result<Json<Value>, WebError> {
     check_auth(&state, &headers)?;
-    Ok(match state.agent.try_lock() {
-        Ok(guard) => match guard.as_ref() {
-            Some(agent) => {
-                let v = status_json(agent);
-                *state.snapshot.lock().await = v.clone();
-                Json(v)
-            }
-            None => Json(snapshot_or_idle(&state).await),
-        },
-        // Lock held by a streaming turn — return the last snapshot.
-        Err(_) => Json(state.snapshot.lock().await.clone()),
-    })
+    let fresh: Option<Value> = match state.session.try_lock() {
+        Ok(sess) if !sess.busy => sess.agent.as_ref().map(status_json),
+        _ => None,
+    };
+    if let Some(v) = fresh {
+        *state.snapshot.lock().await = v.clone();
+        return Ok(Json(v));
+    }
+    // Lock held by a streaming turn — return the last snapshot, or an idle
+    // status object if nothing has been recorded yet (never raw null).
+    let saved = state.snapshot.lock().await.clone();
+    if !saved.is_null() {
+        return Ok(Json(saved));
+    }
+    Ok(Json(snapshot_or_idle(&state).await))
+}
+
+/// Store a status snapshot computed from `agent`, with the given busy flag.
+async fn set_snapshot_for(state: &WebState, agent: &AgentSession, busy: bool) {
+    let mut v = status_json(agent);
+    if let Some(o) = v.as_object_mut() {
+        o.insert("busy".into(), json!(busy));
+    }
+    *state.snapshot.lock().await = v;
 }
 
 async fn snapshot_or_idle(state: &WebState) -> Value {
@@ -474,10 +515,11 @@ async fn snapshot_or_idle(state: &WebState) -> Value {
         return saved;
     }
     // Nothing has run yet and the agent is in transition.
+    let resolved = state.resolved.lock().await.clone();
     json!({
-        "model": state.resolved.model,
-        "base_url": state.resolved.base_url,
-        "api_key_set": state.resolved.api_key.is_some(),
+        "model": resolved.model,
+        "base_url": resolved.base_url,
+        "api_key_set": resolved.api_key.is_some(),
         "session_id": null,
         "session_title": null,
         "estimated_context_tokens": 0,
@@ -526,6 +568,7 @@ fn status_value(
         "skill_count": skill_count,
         "max_turns": max_turns,
         "soft_limit": soft_limit,
+        "busy": false,
     })
 }
 
@@ -578,10 +621,10 @@ async fn api_history(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, WebError> {
     check_auth(&state, &headers)?;
-    let entries = Session::load(&id).map_err(|e| {
+    let entries = Session::load(&id).map_err(|_| {
         WebError::new(
             StatusCode::NOT_FOUND,
-            format!("session '{}' not found: {}", id, e),
+            format!("session '{}' not found or unreadable", id),
         )
     })?;
     Ok(Json(json!({
@@ -608,34 +651,36 @@ async fn api_resources(
         })
         .collect();
 
-    let mcp = match state.agent.try_lock() {
-        Ok(guard) => match guard.as_ref() {
-            Some(agent) => {
-                let mcp_json: Vec<Value> = agent
-                    .mcp
-                    .summaries()
-                    .into_iter()
-                    .map(|s| {
-                        json!({
-                            "name": s.name,
-                            "transport": s.transport,
-                            "tools": s.tools.iter().map(|t| {
-                                json!({
-                                    "name": t.name,
-                                    "description": t.description,
-                                })
-                            }).collect::<Vec<_>>(),
-                        })
+    let built: Option<Value> = match state.session.try_lock() {
+        Ok(sess) if !sess.busy => sess.agent.as_ref().map(|agent| {
+            let mcp_json: Vec<Value> = agent
+                .mcp
+                .summaries()
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "name": s.name,
+                        "transport": s.transport,
+                        "tools": s.tools.iter().map(|t| {
+                            json!({
+                                "name": t.name,
+                                "description": t.description,
+                            })
+                        }).collect::<Vec<_>>(),
                     })
-                    .collect();
-                let v = json!({ "skills": skills_json, "mcp": mcp_json });
-                *state.resources.lock().await = v.clone();
-                v
-            }
-            None => state.resources.lock().await.clone(),
-        },
+                })
+                .collect();
+            json!({ "skills": skills_json, "mcp": mcp_json })
+        }),
         // Lock held by a streaming turn — return the cached snapshot.
-        Err(_) => state.resources.lock().await.clone(),
+        _ => None,
+    };
+    let mcp = match built {
+        Some(v) => {
+            *state.resources.lock().await = v.clone();
+            v
+        }
+        None => state.resources.lock().await.clone(),
     };
     Ok(Json(mcp))
 }
@@ -646,23 +691,15 @@ async fn api_session_title(
     Json(req): Json<TitleReq>,
 ) -> Result<Json<Value>, WebError> {
     check_auth(&state, &headers)?;
-    let mut guard = match state.agent.try_lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            return Err(WebError::new(
-                StatusCode::CONFLICT,
-                "agent busy — cannot rename while a turn is in flight",
-            ));
-        }
+    let status = {
+        let mut sess = state.session.lock().await;
+        let agent = sess.idle_agent_mut()?;
+        agent
+            .session
+            .set_title(&req.title)
+            .map_err(WebError::from)?;
+        status_json(agent)
     };
-    let agent = guard
-        .as_mut()
-        .ok_or_else(|| WebError::new(StatusCode::CONFLICT, "agent unavailable"))?;
-    agent
-        .session
-        .set_title(&req.title)
-        .map_err(WebError::from)?;
-    let status = status_json(agent);
     *state.snapshot.lock().await = status.clone();
     Ok(Json(json!({ "ok": true, "status": status })))
 }
@@ -670,16 +707,30 @@ async fn api_session_title(
 async fn api_chat_resume(
     State(state): State<Arc<WebState>>,
     headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
     Json(req): Json<ResumeReq>,
 ) -> Result<Json<Value>, WebError> {
-    check_auth(&state, &headers)?;
-    let mut agent = AgentSession::resume(
+    check_stream_auth(&state, &headers, query.token.as_deref())?;
+    {
+        let mut sess = state.session.lock().await;
+        if sess.busy {
+            return Err(WebError::new(
+                StatusCode::CONFLICT,
+                "a conversation is already in flight",
+            ));
+        }
+        sess.busy = true;
+    }
+    let memory = state.memory.lock().await.clone();
+    let kstore = state.kstore.lock().await.clone();
+    let resolved = state.resolved.lock().await.clone();
+    let mut agent = match AgentSession::resume(
         state.config.clone(),
         state.soul.clone(),
-        state.memory.clone(),
-        state.kstore.clone(),
+        memory,
+        kstore,
         state.skills.clone(),
-        state.resolved.clone(),
+        resolved,
         SessionOptions {
             no_stream: false,
             no_tools: false,
@@ -687,27 +738,28 @@ async fn api_chat_resume(
             session_name: None,
         },
         &req.session_id,
-    )
-    .map_err(|e| {
-        WebError::new(
-            StatusCode::NOT_FOUND,
-            format!("session '{}' not found: {}", req.session_id, e),
-        )
-    })?;
+    ) {
+        Ok(agent) => agent,
+        Err(_) => {
+            state.session.lock().await.busy = false;
+            return Err(WebError::new(
+                StatusCode::NOT_FOUND,
+                format!("session '{}' not found or unreadable", req.session_id),
+            ));
+        }
+    };
     agent.start_mcp().await;
     let history = history_from_messages(&agent.messages);
     let status = status_json(&agent);
     {
-        let mut guard = state.agent.lock().await;
-        if guard.is_some() {
-            return Err(WebError::new(
-                StatusCode::CONFLICT,
-                "a conversation is already in flight",
-            ));
-        }
-        *guard = Some(agent);
-        *state.snapshot.lock().await = status.clone();
+        let mut sess = state.session.lock().await;
+        sess.agent = Some(agent);
+        sess.busy = false;
+        sess.abort = None;
+        sess.approval_tx = None;
+        sess.pending_approval = None;
     }
+    *state.snapshot.lock().await = status.clone();
     Ok(Json(
         json!({ "ok": true, "status": status, "history": history }),
     ))
@@ -750,19 +802,25 @@ async fn api_models(
     headers: HeaderMap,
 ) -> Result<Json<Value>, WebError> {
     check_auth(&state, &headers)?;
-    let current = match state.agent.try_lock() {
-        Ok(guard) => guard
-            .as_ref()
-            .map(|a| a.resolved.model.clone())
-            .unwrap_or_else(|| state.resolved.model.clone()),
-        Err(_) => state
-            .snapshot
-            .lock()
-            .await
-            .get("model")
-            .and_then(|m| m.as_str())
-            .map(String::from)
-            .unwrap_or_else(|| state.resolved.model.clone()),
+    let from_agent = match state.session.try_lock() {
+        Ok(sess) if !sess.busy => sess.agent.as_ref().map(|a| a.resolved.model.clone()),
+        _ => None,
+    };
+    let current = match from_agent {
+        Some(m) => m,
+        None => {
+            let from_snapshot = state
+                .snapshot
+                .lock()
+                .await
+                .get("model")
+                .and_then(|m| m.as_str())
+                .map(String::from);
+            match from_snapshot {
+                Some(m) => m,
+                None => state.resolved.lock().await.model.clone(),
+            }
+        }
     };
     let mut provider_names: Vec<&String> = state.config.providers.keys().collect();
     provider_names.sort();
@@ -784,12 +842,15 @@ async fn api_model(
     Json(req): Json<ModelReq>,
 ) -> Result<Json<Value>, WebError> {
     check_auth(&state, &headers)?;
-    let mut guard = state.agent.lock().await;
-    let agent = guard
-        .as_mut()
-        .ok_or_else(|| WebError::new(StatusCode::CONFLICT, "agent unavailable"))?;
-    let label = agent.switch_model(&req.name).map_err(WebError::from)?;
-    let status = status_json(agent);
+    let (label, resolved, status) = {
+        let mut sess = state.session.lock().await;
+        let agent = sess.idle_agent_mut()?;
+        let label = agent.switch_model(&req.name).map_err(WebError::from)?;
+        let resolved = agent.resolved.clone();
+        let status = status_json(agent);
+        (label, resolved, status)
+    };
+    *state.resolved.lock().await = resolved;
     *state.snapshot.lock().await = status.clone();
     Ok(Json(
         json!({ "ok": true, "label": label, "status": status }),
@@ -801,12 +862,14 @@ async fn api_undo(
     headers: HeaderMap,
 ) -> Result<Json<Value>, WebError> {
     check_auth(&state, &headers)?;
-    let mut guard = state.agent.lock().await;
-    let agent = guard
-        .as_mut()
-        .ok_or_else(|| WebError::new(StatusCode::CONFLICT, "agent unavailable"))?;
-    let undone = agent.undo();
-    *state.snapshot.lock().await = status_json(agent);
+    let (undone, status) = {
+        let mut sess = state.session.lock().await;
+        let agent = sess.idle_agent_mut()?;
+        let undone = agent.undo();
+        let status = status_json(agent);
+        (undone, status)
+    };
+    *state.snapshot.lock().await = status;
     Ok(Json(json!({ "ok": true, "undone": undone })))
 }
 
@@ -815,12 +878,12 @@ async fn api_clear(
     headers: HeaderMap,
 ) -> Result<Json<Value>, WebError> {
     check_auth(&state, &headers)?;
-    let mut guard = state.agent.lock().await;
-    let agent = guard
-        .as_mut()
-        .ok_or_else(|| WebError::new(StatusCode::CONFLICT, "agent unavailable"))?;
-    agent.clear().map_err(WebError::from)?;
-    let status = status_json(agent);
+    let status = {
+        let mut sess = state.session.lock().await;
+        let agent = sess.idle_agent_mut()?;
+        agent.clear().map_err(WebError::from)?;
+        status_json(agent)
+    };
     *state.snapshot.lock().await = status.clone();
     Ok(Json(json!({ "ok": true, "status": status })))
 }
@@ -830,18 +893,18 @@ async fn api_stop(
     headers: HeaderMap,
 ) -> Result<Json<Value>, WebError> {
     check_auth(&state, &headers)?;
-    let abort = state.abort.lock().await.take();
-    match abort {
-        Some(tx) => {
-            let _ = tx.send(());
-            Ok(Json(json!({ "ok": true, "stopped": true })))
-        }
-        None => Ok(Json(json!({
+    let mut sess = state.session.lock().await;
+    if !sess.busy {
+        return Ok(Json(json!({
             "ok": true,
             "stopped": false,
             "message": "no conversation in flight"
-        }))),
+        })));
     }
+    if let Some(tx) = sess.abort.take() {
+        let _ = tx.send(());
+    }
+    Ok(Json(json!({ "ok": true, "stopped": true })))
 }
 
 /// Accept an approval decision for the pending dangerous tool call.
@@ -859,26 +922,41 @@ async fn api_tool_approve(
             "approval_id is required",
         ));
     }
-    let approval_tx = {
-        let guard = state.approval_tx.lock().await;
-        guard.clone()
+    let mut sess = state.session.lock().await;
+    if !sess.busy {
+        return Err(WebError::new(StatusCode::CONFLICT, "no turn in flight"));
+    }
+    if sess.pending_approval.as_deref() != Some(approval_id.as_str()) {
+        return Err(WebError::new(
+            StatusCode::CONFLICT,
+            "no matching tool approval is pending",
+        ));
+    }
+    let Some(tx) = sess.approval_tx.clone() else {
+        return Err(WebError::new(
+            StatusCode::CONFLICT,
+            "no matching tool approval is pending",
+        ));
     };
-    match approval_tx {
-        Some(tx) => {
-            let _ = tx.send(ApprovalDecision {
-                approval_id: approval_id.clone(),
-                approve,
-            });
+    match tx.send(ApprovalDecision {
+        approval_id: approval_id.clone(),
+        approve,
+    }) {
+        Ok(()) => {
+            sess.pending_approval = None;
             Ok(Json(json!({
                 "ok": true,
                 "approved": approve,
                 "approval_id": approval_id
             })))
         }
-        None => Err(WebError::new(
-            StatusCode::CONFLICT,
-            "no tool approval is pending",
-        )),
+        Err(_) => {
+            sess.pending_approval = None;
+            Err(WebError::new(
+                StatusCode::CONFLICT,
+                "approval channel closed",
+            ))
+        }
     }
 }
 
@@ -917,15 +995,52 @@ fn sse_data(ev: &Event) -> serde_json::Result<String> {
 }
 
 fn sse_stream(rx: broadcast::Receiver<Event>) -> impl Stream<Item = Result<SseEvent, Infallible>> {
-    BroadcastStream::new(rx)
-        .filter_map(|item| std::future::ready(item.ok()))
-        .map(|ev| Ok::<_, Infallible>(SseEvent::default().data(sse_data(&ev).unwrap_or_default())))
+    BroadcastStream::new(rx).map(|item| {
+        let ev = match item {
+            Ok(ev) => ev,
+            Err(BroadcastStreamRecvError::Lagged(n)) => Event::Error {
+                message: format!("stream lagged; {n} events dropped — reload the session"),
+            },
+        };
+        Ok::<_, Infallible>(SseEvent::default().data(sse_data(&ev).unwrap_or_default()))
+    })
+}
+
+/// Patch the snapshot's busy flag to false, or synthesize an idle status
+/// object when no snapshot exists yet.
+async fn set_snapshot_idle(state: &WebState, status: Option<Value>) {
+    if let Some(s) = status {
+        *state.snapshot.lock().await = s;
+        return;
+    }
+    let mut snap = state.snapshot.lock().await;
+    if let Some(o) = snap.as_object_mut() {
+        o.insert("busy".into(), json!(false));
+    } else {
+        let resolved = state.resolved.lock().await.clone();
+        *snap = json!({
+            "model": resolved.model,
+            "base_url": resolved.base_url,
+            "api_key_set": resolved.api_key.is_some(),
+            "session_id": null,
+            "session_title": null,
+            "estimated_context_tokens": 0,
+            "context_budget": null,
+            "token_usage": { "prompt": 0, "completion": 0, "total": 0 },
+            "tool_count": 0,
+            "mcp_tool_count": 0,
+            "skill_count": state.skills.skills.len(),
+            "max_turns": state.config.max_turns(),
+            "soft_limit": state.config.soft_limit(),
+            "busy": false,
+        });
+    }
 }
 
 /// Take the agent out of shared state, run one turn, and stream its events.
-/// The lock is moved into a background task, so it is held for the whole turn
-/// (one conversation at a time, like the REPL); the session is restored when
-/// the turn finishes. A fresh agent is rebuilt if the turn is aborted.
+/// The agent is owned by the background task for the whole turn (one
+/// conversation at a time, like the REPL); the session is restored when the
+/// turn finishes. A fresh agent is rebuilt if the turn is aborted.
 async fn spawn_turn(
     state: Arc<WebState>,
     prompt: Option<String>,
@@ -933,23 +1048,41 @@ async fn spawn_turn(
     let (tx, bcast_rx) = broadcast::channel(512);
     let (abort_tx, abort_rx) = oneshot::channel();
 
-    {
-        let mut busy = state.abort.lock().await;
-        if busy.is_some() {
+    // Atomically claim busy and take the agent.
+    let taken = {
+        let mut sess = state.session.lock().await;
+        if sess.busy {
             return Err(WebError::new(
                 StatusCode::CONFLICT,
                 "a conversation is already in flight",
             ));
         }
-        *busy = Some(abort_tx);
-    }
+        sess.busy = true;
+        sess.abort = Some(abort_tx);
+        sess.approval_tx = None;
+        sess.pending_approval = None;
+        sess.agent.take()
+    };
+    let agent = match taken {
+        Some(agent) => agent,
+        None => match build_agent(&state).await {
+            Ok(agent) => agent,
+            Err(e) => {
+                let mut sess = state.session.lock().await;
+                sess.busy = false;
+                sess.abort = None;
+                return Err(WebError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    e.to_string(),
+                ));
+            }
+        },
+    };
+    set_snapshot_for(&state, &agent, true).await;
 
     let state2 = state.clone();
     tokio::spawn(async move {
-        let mut agent = {
-            let mut guard = state2.agent.lock().await;
-            guard.take().expect("agent must be Some when idle")
-        };
+        let mut agent = agent;
 
         // Give every fresh session a meaningful title from its first message.
         if let Some(prompt) = &prompt
@@ -967,7 +1100,10 @@ async fn spawn_turn(
         let handle_and_rx = if agent.config.security.require_tool_approval {
             let (approval_tx, approval_rx) =
                 tokio::sync::mpsc::unbounded_channel::<ApprovalDecision>();
-            *state2.approval_tx.lock().await = Some(approval_tx.clone());
+            {
+                let mut sess = state2.session.lock().await;
+                sess.approval_tx = Some(approval_tx.clone());
+            }
             match &prompt {
                 Some(prompt) => agent.chat_events_spawned_with_approval(
                     prompt,
@@ -979,7 +1115,6 @@ async fn spawn_turn(
                 }
             }
         } else {
-            *state2.approval_tx.lock().await = None;
             match &prompt {
                 Some(prompt) => agent.chat_events_spawned(prompt),
                 None => agent.retry_events_spawned(),
@@ -989,9 +1124,17 @@ async fn spawn_turn(
             Ok(pair) => pair,
             Err(e) => {
                 eprintln!("{} web: failed to start turn: {}", "✗".red(), e);
-                *state2.agent.lock().await = build_agent(&state2).await.ok();
-                *state2.abort.lock().await = None;
-                *state2.approval_tx.lock().await = None;
+                let replacement = build_agent(&state2).await.ok();
+                let status = replacement.as_ref().map(status_json);
+                {
+                    let mut sess = state2.session.lock().await;
+                    sess.agent = replacement;
+                    sess.busy = false;
+                    sess.abort = None;
+                    sess.approval_tx = None;
+                    sess.pending_approval = None;
+                }
+                set_snapshot_idle(&state2, status).await;
                 let _ = tx.send(Event::Error {
                     message: e.to_string(),
                 });
@@ -1005,6 +1148,17 @@ async fn spawn_turn(
             tokio::select! {
                 ev = rx.recv() => match ev {
                     Some(ev) => {
+                        match &ev {
+                            Event::ToolApprovalRequired { approval_id, .. } => {
+                                let mut sess = state2.session.lock().await;
+                                sess.pending_approval = Some(approval_id.clone());
+                            }
+                            Event::ToolResult { .. } | Event::Done | Event::Error { .. } => {
+                                let mut sess = state2.session.lock().await;
+                                sess.pending_approval = None;
+                            }
+                            _ => {}
+                        }
                         // Ignore send errors: no SSE receiver means the client
                         // disconnected, but the turn still completes and the
                         // session is restored.
@@ -1027,45 +1181,82 @@ async fn spawn_turn(
             }
         }
 
-        let mut guard = state2.agent.lock().await;
-        if stopped {
+        let outcome = if stopped {
             handle.abort();
+            let _ = handle.await;
             eprintln!("{} web: turn stopped via /api/stop", "⟡".dimmed());
-            *guard = build_agent(&state2).await.ok();
+            refresh_stores_from_disk(&state2).await;
+            build_agent(&state2).await.ok()
         } else {
             match handle.await {
-                Ok(Ok(agent)) => *guard = Some(agent),
+                Ok(Ok(agent)) => Some(agent),
                 Ok(Err(e)) => {
                     eprintln!("{} web agent error: {}", "✗".red(), e);
-                    *guard = build_agent(&state2).await.ok();
+                    refresh_stores_from_disk(&state2).await;
+                    build_agent(&state2).await.ok()
                 }
                 Err(e) => {
                     eprintln!("{} web task join error: {}", "✗".red(), e);
-                    *guard = build_agent(&state2).await.ok();
+                    refresh_stores_from_disk(&state2).await;
+                    build_agent(&state2).await.ok()
                 }
             }
+        };
+
+        let status = match &outcome {
+            Some(agent) => {
+                *state2.memory.lock().await = agent.memory.clone();
+                *state2.kstore.lock().await = agent.kstore.clone();
+                *state2.resolved.lock().await = agent.resolved.clone();
+                Some(status_json(agent))
+            }
+            None => None,
+        };
+        {
+            let mut sess = state2.session.lock().await;
+            sess.agent = outcome;
+            sess.busy = false;
+            sess.abort = None;
+            sess.approval_tx = None;
+            sess.pending_approval = None;
         }
-        if let Some(ref a) = *guard {
-            *state2.snapshot.lock().await = status_json(a);
-        }
-        drop(guard);
-        *state2.abort.lock().await = None;
-        *state2.approval_tx.lock().await = None;
+        set_snapshot_idle(&state2, status).await;
     });
 
     Ok(bcast_rx)
 }
 
-/// Rebuild a fresh session from the boot data (used after a stopped/aborted
+/// Reload the memory and knowledge stores from disk (including any project
+/// overlay) so a rebuilt agent sees out-of-band edits.
+async fn refresh_stores_from_disk(state: &WebState) {
+    let overlay = std::env::current_dir()
+        .ok()
+        .as_ref()
+        .and_then(|cwd| crate::overlay::discover_overlay(cwd))
+        .map(|p| crate::overlay::analyze_overlay(&p));
+    match crate::overlay::load_memories(overlay.as_ref()) {
+        Ok(m) => *state.memory.lock().await = m,
+        Err(e) => eprintln!("web: failed to reload memory: {}", e),
+    }
+    match crate::overlay::load_knowledge(overlay.as_ref()) {
+        Ok(k) => *state.kstore.lock().await = k,
+        Err(e) => eprintln!("web: failed to reload knowledge store: {}", e),
+    }
+}
+
+/// Rebuild a fresh session from the shared stores (used after a stopped/aborted
 /// turn, or when a turn failed to hand the session back).
 async fn build_agent(state: &WebState) -> Result<AgentSession> {
+    let memory = state.memory.lock().await.clone();
+    let kstore = state.kstore.lock().await.clone();
+    let resolved = state.resolved.lock().await.clone();
     let mut agent = AgentSession::new(
         state.config.clone(),
         state.soul.clone(),
-        state.memory.clone(),
-        state.kstore.clone(),
+        memory,
+        kstore,
         state.skills.clone(),
-        state.resolved.clone(),
+        resolved,
         SessionOptions {
             no_stream: false,
             no_tools: false,
@@ -1102,15 +1293,19 @@ mod tests {
                 content: "test".into(),
                 source: std::path::PathBuf::from("test"),
             },
-            memory: MemoryStore::default(),
-            kstore: KnowledgeStore::default(),
+            memory: Mutex::new(MemoryStore::default()),
+            kstore: Mutex::new(KnowledgeStore::default()),
             skills: SkillsIndex::default(),
-            resolved: sample_resolved(),
-            agent: Mutex::new(None),
-            abort: Mutex::new(None),
+            resolved: Mutex::new(sample_resolved()),
+            session: Mutex::new(SessionState {
+                agent: None,
+                busy: false,
+                abort: None,
+                approval_tx: None,
+                pending_approval: None,
+            }),
             snapshot: Mutex::new(Value::Null),
             resources: Mutex::new(json!({ "skills": [], "mcp": [] })),
-            approval_tx: Mutex::new(None),
             auth_token: None,
             bind_host: "127.0.0.1".into(),
         }
@@ -1152,6 +1347,7 @@ mod tests {
         assert_eq!(v["skill_count"], 3);
         assert_eq!(v["max_turns"], 150);
         assert_eq!(v["soft_limit"], 10);
+        assert_eq!(v["busy"], false);
         // Optional budget serializes as JSON null.
         assert_eq!(
             status_value(
@@ -1480,5 +1676,128 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    fn approve_request(approval_id: &str, approve: bool) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/tool/approve")
+            .header("Host", "localhost")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(format!(
+                r#"{{"approval_id":"{}","approve":{}}}"#,
+                approval_id, approve
+            )))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn tool_approve_validates_and_delivers_decision() {
+        use tower::ServiceExt;
+
+        let state = test_state();
+        let (tx, mut rx) = mpsc::unbounded_channel::<ApprovalDecision>();
+        {
+            let mut sess = state.session.try_lock().unwrap();
+            sess.busy = true;
+            sess.approval_tx = Some(tx);
+            sess.pending_approval = Some("appr-1".into());
+        }
+        let state = Arc::new(state);
+        let app = router(state.clone());
+
+        // Wrong id -> 409.
+        let resp = app
+            .clone()
+            .oneshot(approve_request("wrong", true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // Correct id -> 200 and decision delivered.
+        let resp = app
+            .clone()
+            .oneshot(approve_request("appr-1", true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let decision = rx.recv().await.unwrap();
+        assert_eq!(
+            decision,
+            ApprovalDecision {
+                approval_id: "appr-1".into(),
+                approve: true,
+            }
+        );
+
+        // Second call -> 409 (pending cleared).
+        let resp = app.oneshot(approve_request("appr-1", true)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn stop_signals_abort_and_keeps_busy() {
+        use tower::ServiceExt;
+
+        let state = test_state();
+        let (abort_tx, abort_rx) = oneshot::channel::<()>();
+        {
+            let mut sess = state.session.try_lock().unwrap();
+            sess.busy = true;
+            sess.abort = Some(abort_tx);
+        }
+        let state = Arc::new(state);
+        let app = router(state.clone());
+
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/stop")
+                    .header("Host", "localhost")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["stopped"], true);
+        abort_rx.await.unwrap();
+        // Busy stays true until the turn task finishes unwinding.
+        let sess = state.session.lock().await;
+        assert!(sess.busy);
+    }
+
+    #[tokio::test]
+    async fn status_returns_busy_idle_object_when_snapshot_null() {
+        use tower::ServiceExt;
+
+        let state = test_state();
+        state.session.try_lock().unwrap().busy = true;
+        let app = router(Arc::new(state));
+
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/status")
+                    .header("Host", "localhost")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["busy"], true);
+        assert_eq!(v["model"], "test-model");
+        assert!(!v.is_null());
     }
 }

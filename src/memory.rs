@@ -42,6 +42,7 @@ const SUMMARIZE_INPUT_CHAR_CAP: usize = 12_000;
 /// joined with the "\n---\n" separator (5 chars per join). Returns a count in
 /// `0..=entries.len()`; the caller decides how to handle 0 (a single entry
 /// larger than the whole budget).
+#[allow(dead_code)]
 fn split_at_char_budget(entries: &[String], budget: usize) -> usize {
     let mut used = 0usize;
     for (i, entry) in entries.iter().enumerate() {
@@ -54,6 +55,33 @@ fn split_at_char_budget(entries: &[String], budget: usize) -> usize {
         }
     }
     entries.len()
+}
+
+/// Partition `entries` into `(to_summarize, kept)` without truncating or
+/// dropping any entry. An entry is added to `to_summarize` greedily iff its own
+/// length is within `budget` AND appending it (with the 5-char "\n---\n"
+/// separator) keeps the accumulated total within `budget`. Every other entry —
+/// including any single entry larger than the whole budget — is preserved in
+/// `kept`.
+fn partition_for_summary(entries: &[String], budget: usize) -> (Vec<String>, Vec<String>) {
+    let mut to_summarize = Vec::new();
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for entry in entries {
+        let len = entry.chars().count();
+        if len > budget {
+            kept.push(entry.clone());
+            continue;
+        }
+        let sep = if to_summarize.is_empty() { 0 } else { 5 };
+        if used + sep + len <= budget {
+            used += sep + len;
+            to_summarize.push(entry.clone());
+        } else {
+            kept.push(entry.clone());
+        }
+    }
+    (to_summarize, kept)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -141,28 +169,45 @@ impl MemoryStore {
 
     #[allow(dead_code)]
     pub fn remove_memory(&mut self, substring: &str) -> Result<bool> {
-        let before = self.memory_entries.len();
+        if substring.is_empty() {
+            anyhow::bail!("memory remove requires a non-empty substring");
+        }
+        let before_global = self.memory_entries.len();
         self.memory_entries.retain(|e| !e.contains(substring));
-        let removed = self.memory_entries.len() < before;
-        if removed {
+        let global_removed = self.memory_entries.len() < before_global;
+        let before_overlay = self.overlay_memory_entries.len();
+        self.overlay_memory_entries
+            .retain(|e| !e.contains(substring));
+        let overlay_removed = self.overlay_memory_entries.len() < before_overlay;
+        if global_removed {
             self.save_memory()?;
         }
-        Ok(removed)
+        Ok(global_removed || overlay_removed)
     }
 
     #[allow(dead_code)]
     pub fn replace_memory(&mut self, old_text: &str, new_text: &str) -> Result<bool> {
-        let mut found = false;
+        if old_text.is_empty() {
+            anyhow::bail!("memory replace requires non-empty old text");
+        }
+        let mut global_changed = false;
         for entry in &mut self.memory_entries {
             if entry.contains(old_text) {
                 *entry = entry.replace(old_text, new_text);
-                found = true;
+                global_changed = true;
             }
         }
-        if found {
+        let mut overlay_changed = false;
+        for entry in &mut self.overlay_memory_entries {
+            if entry.contains(old_text) {
+                *entry = entry.replace(old_text, new_text);
+                overlay_changed = true;
+            }
+        }
+        if global_changed {
             self.save_memory()?;
         }
-        Ok(found)
+        Ok(global_changed || overlay_changed)
     }
 
     #[allow(dead_code)]
@@ -223,7 +268,9 @@ impl MemoryStore {
 
     /// Global memory entries followed by project overlay entries.
     pub fn all_memory_entries(&self) -> impl Iterator<Item = &String> {
-        self.memory_entries.iter().chain(&self.overlay_memory_entries)
+        self.memory_entries
+            .iter()
+            .chain(&self.overlay_memory_entries)
     }
 
     /// Global user entries followed by project overlay entries.
@@ -241,56 +288,60 @@ impl MemoryStore {
             return Ok(());
         }
 
-        // Need to summarize if exceeding threshold
-        if total > config.summarize_threshold {
-            let entries_to_summarize = total - config.max_entries;
-            if entries_to_summarize == 0 {
-                return Ok(());
-            }
-
-            // Take the oldest entries (front of the list) for summarization
-            let split_point = entries_to_summarize as usize;
-            let old_entries: Vec<String> = self.memory_entries[..split_point].to_vec();
-            let recent_entries: Vec<String> = self.memory_entries[split_point..].to_vec();
-
-            // The summarizer input is capped (see summarize_entries). Only
-            // feed it the oldest entries that fit under the cap and keep the
-            // remainder as regular entries — otherwise everything past the
-            // cap would be silently discarded without ever being summarized.
-            let summarizable = split_at_char_budget(&old_entries, SUMMARIZE_INPUT_CHAR_CAP);
-            let (to_summarize, kept) = old_entries.split_at(summarizable.max(1));
-
-            // Summarize old entries
-            let new_summary = self.summarize_entries(client, to_summarize).await?;
-
-            // Merge with existing summary
-            let merged_summary = match &self.summary {
-                Some(existing) => {
-                    format!(
-                        "PAST SUMMARY:\n{}\n\nADDITIONAL SUMMARY:\n{}",
-                        existing, new_summary
-                    )
-                }
-                None => new_summary,
-            };
-
-            self.summary = Some(merged_summary);
-            // Entries that didn't fit the summarizer input stay in the list.
-            let mut remaining = kept.to_vec();
-            remaining.extend(recent_entries);
-            self.memory_entries = remaining;
-
-            // Persist both the summary and the trimmed entry list — without
-            // saving the entries here, the summarized entries would resurrect
-            // on the next load and get folded into the summary again.
-            self.save_summary()?;
-            self.save_memory()?;
-        } else {
-            // Over max_entries but under threshold — just cap
-            let cutoff = total - config.max_entries;
-            self.memory_entries = self.memory_entries[cutoff as usize..].to_vec();
-            self.save_memory()?;
+        // Never drop entries while still under the summarization threshold —
+        // silently discarding oldest entries here would be data loss.
+        let threshold = config.summarize_threshold.max(config.max_entries);
+        if total <= threshold {
+            return Ok(());
         }
+
+        let overflow = total - config.max_entries;
+
+        // Take the oldest entries (front of the list) for summarization.
+        let split_point = overflow as usize;
+        let old_entries: Vec<String> = self.memory_entries[..split_point].to_vec();
+        let recent_entries: Vec<String> = self.memory_entries[split_point..].to_vec();
+
+        // The summarizer input is capped (see summarize_entries). Only feed it
+        // entries that fit under the cap; keep the remainder as regular
+        // entries. Unlike a truncating split, every oversized entry lands in
+        // `kept`, so nothing is dropped without being summarized.
+        let (to_summarize, kept) = partition_for_summary(&old_entries, SUMMARIZE_INPUT_CHAR_CAP);
+        if to_summarize.is_empty() {
+            // Nothing can be summarized safely — leave memory untouched.
+            return Ok(());
+        }
+
+        let new_summary = self.summarize_entries(client, &to_summarize).await?;
+        if new_summary.trim().is_empty() {
+            anyhow::bail!(
+                "memory summarizer returned an empty summary; keeping existing memory entries"
+            );
+        }
+
+        // Merge with existing summary
+        let merged_summary = match &self.summary {
+            Some(existing) => {
+                format!(
+                    "PAST SUMMARY:\n{}\n\nADDITIONAL SUMMARY:\n{}",
+                    existing, new_summary
+                )
+            }
+            None => new_summary,
+        };
+
+        // Entries that didn't fit the summarizer input stay in the list.
+        let mut remaining = kept;
+        remaining.extend(recent_entries);
+
+        self.summary = Some(merged_summary);
+        self.memory_entries = remaining;
+
+        // Persist both the summary and the trimmed entry list — without saving
+        // the entries here, the summarized entries would resurrect on the next
+        // load and get folded into the summary again.
+        self.save_summary()?;
+        self.save_memory()?;
 
         Ok(())
     }
@@ -465,7 +516,9 @@ mod tests {
             memory_entries: vec!["global fact".to_string()],
             ..Default::default()
         };
-        store.overlay_memory_entries.push("project fact".to_string());
+        store
+            .overlay_memory_entries
+            .push("project fact".to_string());
 
         // Prompt shows both.
         let formatted = store.format_for_prompt();
@@ -476,6 +529,71 @@ mod tests {
         let serialized = MemoryStore::serialize_entries(&store.memory_entries);
         assert!(serialized.contains("global fact"));
         assert!(!serialized.contains("project fact"));
+    }
+
+    #[test]
+    fn partition_for_summary_keeps_oversized_entry() {
+        let oversized = "x".repeat(100);
+        let entries = vec![
+            "short".to_string(),
+            oversized.clone(),
+            "0123456789".to_string(),
+        ];
+        let (to_summarize, kept) = partition_for_summary(&entries, 30);
+        assert_eq!(
+            to_summarize,
+            vec!["short".to_string(), "0123456789".to_string()]
+        );
+        assert_eq!(kept, vec![oversized]);
+    }
+
+    #[test]
+    fn partition_for_summary_with_no_room_keeps_everything() {
+        let entries = vec!["abc".to_string(), "def".to_string()];
+        let (to_summarize, kept) = partition_for_summary(&entries, 2);
+        assert!(to_summarize.is_empty());
+        assert_eq!(kept, entries);
+    }
+
+    #[test]
+    fn remove_memory_rejects_empty_substring() {
+        let mut store = MemoryStore {
+            memory_entries: vec!["keep me".to_string(), "and me".to_string()],
+            overlay_memory_entries: vec!["project fact".to_string()],
+            ..Default::default()
+        };
+        let result = store.remove_memory("");
+        assert!(result.is_err());
+        assert_eq!(store.memory_entries, vec!["keep me", "and me"]);
+        assert_eq!(store.overlay_memory_entries, vec!["project fact"]);
+    }
+
+    #[test]
+    fn replace_memory_rejects_empty_old_text() {
+        let mut store = MemoryStore {
+            memory_entries: vec!["keep me".to_string()],
+            overlay_memory_entries: vec!["project fact".to_string()],
+            ..Default::default()
+        };
+        let result = store.replace_memory("", "new");
+        assert!(result.is_err());
+        assert_eq!(store.memory_entries, vec!["keep me"]);
+        assert_eq!(store.overlay_memory_entries, vec!["project fact"]);
+    }
+
+    #[test]
+    fn remove_memory_removes_overlay_entries() {
+        let mut store = MemoryStore {
+            memory_entries: vec!["global fact".to_string()],
+            overlay_memory_entries: vec!["project fact".to_string(), "other fact".to_string()],
+            ..Default::default()
+        };
+        // Only a non-global entry matches, so removal returns true and does not
+        // attempt to persist anything (no save_memory call).
+        let removed = store.remove_memory("project").unwrap();
+        assert!(removed);
+        assert_eq!(store.memory_entries, vec!["global fact"]);
+        assert_eq!(store.overlay_memory_entries, vec!["other fact"]);
     }
 
     #[test]

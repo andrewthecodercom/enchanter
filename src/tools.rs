@@ -944,6 +944,9 @@ fn tool_memory(args: &Value, memory: &mut MemoryStore) -> String {
                         .to_string();
                 }
             };
+            if substring.is_empty() {
+                return "Error: 'remove' requires a non-empty substring".to_string();
+            }
             match memory.remove_memory(substring) {
                 Ok(true) => "Memory entry removed.".to_string(),
                 Ok(false) => "No matching memory entry found.".to_string(),
@@ -958,6 +961,9 @@ fn tool_memory(args: &Value, memory: &mut MemoryStore) -> String {
                         .to_string();
                 }
             };
+            if old_text.is_empty() {
+                return "Error: 'replace' requires non-empty content (old text)".to_string();
+            }
             let new_text = match args.get("new_content").and_then(|v| v.as_str()) {
                 Some(s) => s,
                 None => return "Error: 'replace' requires 'new_content' parameter".to_string(),
