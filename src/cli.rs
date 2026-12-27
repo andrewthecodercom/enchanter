@@ -18,6 +18,8 @@
 //! that keeps MCP servers warm, avoiding cold-start latency. The daemon
 //! listens on a Unix socket and the CLI relays requests to it.
 
+#[cfg(unix)]
+use anyhow::Context;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use colored::Colorize;
@@ -82,8 +84,27 @@ pub struct Args {
     #[arg(long)]
     pub record_redact: bool,
 
+    /// Internal: run the daemon in the foreground (passed to the spawned
+    /// daemon child via argv so we never mutate the environment after fork).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    #[arg(long, hide = true)]
+    pub daemon_foreground: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
+}
+
+/// Decide whether the CLI should route the invocation through the daemon.
+///
+/// Only one-shot `-p` prompts use the daemon. Bare `enchanter` (REPL) and
+/// `--resume`/`--record` sessions must run inline even if a daemon is up.
+#[cfg(unix)]
+fn should_try_daemon(args: &Args) -> bool {
+    args.prompt.is_some()
+        && args.resume.is_none()
+        && args.record.is_none()
+        && !args.no_daemon
+        && !args.no_stream
 }
 
 #[derive(Subcommand, Debug)]
@@ -230,11 +251,46 @@ pub async fn run(args: Args) -> Result<()> {
         return handle_command(cmd, &config, &soul, &memory, &kstore, &skills).await;
     }
 
-    // Try daemon mode first (unless --no-daemon) — Unix only
+    // Try daemon mode first for one-shot prompts only — Unix only.
     #[cfg(unix)]
-    if !args.no_daemon && !args.no_stream {
-        if crate::daemon::is_running().await {
-            // Daemon is running — use it
+    if should_try_daemon(&args) {
+        let ready = if crate::daemon::is_running().await {
+            true
+        } else {
+            // Single prompt mode: try auto-starting daemon
+            eprintln!("{} Daemon not running, starting it...", "⟡".dimmed());
+            let idle = args.idle_timeout;
+            let spawned = tokio::task::spawn_blocking(move || crate::daemon::spawn_daemon(idle))
+                .await
+                .context("waiting for daemon spawn task")
+                .and_then(|res| res);
+            match spawned {
+                Ok(pid) => {
+                    eprintln!("{} Daemon started (PID {})", "✓".green(), pid);
+                    match crate::daemon::wait_for_socket(60).await {
+                        Ok(()) => true,
+                        Err(e) => {
+                            eprintln!(
+                                "{} Daemon did not become ready ({}), falling back to inline mode",
+                                "Warning:".yellow(),
+                                e
+                            );
+                            false
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "{} Could not start daemon ({}), falling back to inline mode",
+                        "Warning:".yellow(),
+                        e
+                    );
+                    false
+                }
+            }
+        };
+
+        if ready {
             let result = crate::daemon::chat_via_daemon(
                 args.prompt.as_deref().unwrap_or(""),
                 args.model.clone(),
@@ -253,45 +309,14 @@ pub async fn run(args: Args) -> Result<()> {
                 }
                 Ok(None) => return Ok(()),
                 Err(e) => {
-                    // Fall back to inline mode
+                    if crate::daemon::chat_request_was_sent(&e) {
+                        // The request reached the daemon and may have executed:
+                        // never re-run the prompt inline. Exit non-zero instead.
+                        return Err(e);
+                    }
                     eprintln!("{} Daemon connection failed: {}", "Warning:".yellow(), e);
                     eprintln!("{} Falling back to inline mode...", "  ↳".dimmed());
                 }
-            }
-        } else if args.prompt.is_some() {
-            // Single prompt mode: try auto-starting daemon
-            eprintln!("{} Daemon not running, starting it...", "⟡".dimmed());
-            let pid = crate::daemon::spawn_daemon(args.idle_timeout)?;
-            eprintln!("{} Daemon started (PID {})", "✓".green(), pid);
-
-            if let Ok(()) = crate::daemon::wait_for_socket(60).await {
-                let result = crate::daemon::chat_via_daemon(
-                    args.prompt.as_deref().unwrap_or(""),
-                    args.model.clone(),
-                    args.system.clone(),
-                    args.no_stream,
-                    args.no_tools,
-                )
-                .await;
-
-                match result {
-                    Ok(Some(text)) => {
-                        if args.no_stream {
-                            println!("{}", text);
-                        }
-                        return Ok(());
-                    }
-                    Ok(None) => return Ok(()),
-                    Err(e) => {
-                        eprintln!("{} Daemon chat failed: {}", "Warning:".yellow(), e);
-                        eprintln!("{} Falling back to inline mode...", "  ↳".dimmed());
-                    }
-                }
-            } else {
-                eprintln!(
-                    "{} Daemon did not become ready, falling back to inline mode",
-                    "Warning:".yellow()
-                );
             }
         }
     }
@@ -589,21 +614,23 @@ pub async fn run(args: Args) -> Result<()> {
 async fn handle_daemon_command(action: &DaemonAction, args: &Args) -> Result<()> {
     match action {
         DaemonAction::Start => {
-            // Check if already running
-            if crate::daemon::is_running().await {
-                eprintln!("{} Daemon is already running.", "Error:".red());
-                return Ok(());
-            }
-
             // If we're the spawned daemon child, run in foreground (block until done).
-            if std::env::var("__ENCHANTER_DAEMON_FOREGROUND").is_ok() {
+            if args.daemon_foreground {
                 crate::daemon::run_daemon(args.idle_timeout).await?;
                 return Ok(());
             }
 
+            // Check if already running
+            if crate::daemon::is_running().await {
+                anyhow::bail!("Daemon is already running.");
+            }
+
             // Otherwise, spawn a background daemon and wait for it to become ready.
             eprintln!("{} Starting daemon...", "⟡".bright_cyan());
-            let pid = crate::daemon::spawn_daemon(args.idle_timeout)?;
+            let idle = args.idle_timeout;
+            let pid = tokio::task::spawn_blocking(move || crate::daemon::spawn_daemon(idle))
+                .await
+                .context("waiting for daemon spawn task")??;
             eprintln!("{} Daemon started (PID {})", "✓".green(), pid);
 
             // Wait for the daemon to become ready
@@ -615,12 +642,13 @@ async fn handle_daemon_command(action: &DaemonAction, args: &Args) -> Result<()>
                         "✓".green(),
                         crate::daemon::socket_path().display()
                     );
+                    Ok(())
                 }
                 Err(e) => {
-                    eprintln!("{} Daemon did not become ready: {}", "Warning:".yellow(), e);
+                    eprintln!("{} Daemon did not become ready: {}", "Error:".red(), e);
+                    Err(e)
                 }
             }
-            Ok(())
         }
         DaemonAction::Stop => {
             eprintln!("{} Stopping daemon...", "⟡".bright_cyan());
@@ -630,19 +658,10 @@ async fn handle_daemon_command(action: &DaemonAction, args: &Args) -> Result<()>
                     Ok(())
                 }
                 Err(e) => {
+                    // Do not remove active socket/PID files here; stop_daemon only
+                    // cleans up files after verifying the process is gone.
                     eprintln!("{} Could not stop daemon: {}", "Error:".red(), e);
-                    // Try to clean up stale files
-                    let sock = crate::daemon::socket_path();
-                    let pid = crate::daemon::pid_path();
-                    if sock.exists() {
-                        std::fs::remove_file(&sock).ok();
-                        eprintln!("{} Removed stale socket", "  ↳".dimmed());
-                    }
-                    if pid.exists() {
-                        std::fs::remove_file(&pid).ok();
-                        eprintln!("{} Removed stale PID file", "  ↳".dimmed());
-                    }
-                    Ok(())
+                    Err(e)
                 }
             }
         }
@@ -943,7 +962,7 @@ async fn handle_command(
                 } else {
                     println!("{}", "═══ SESSIONS ═══".bright_cyan());
                     for s in &sessions {
-                        let short_id = if s.id.len() > 8 { &s.id[..8] } else { &s.id };
+                        let short_id = crate::repl::short_session_id(&s.id);
                         println!(
                             "  {}{}  {} msgs, {}",
                             short_id.bright_white(),
@@ -974,11 +993,7 @@ fn print_banner(info: &SessionInfo) {
         String::new()
     };
 
-    let short_session_id = if info.session_id.len() > 8 {
-        &info.session_id[..8]
-    } else {
-        &info.session_id
-    };
+    let short_session_id = crate::repl::short_session_id(&info.session_id);
     println!(
         "\n  {} {}  session={}",
         "⟡".bright_magenta(),
@@ -1121,4 +1136,56 @@ fn print_init_guidance() {
         "  {} SOUL.md defines who the agent is (loaded into every session); config.yaml has\n    provider/model/API key plus MCP servers; memories/ accumulates notes about you.\n    Next step: run `enchanter config --edit` to choose a provider and API key.",
         "↳".dimmed()
     );
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn base_args() -> Args {
+        Args {
+            model: None,
+            system: None,
+            prompt: None,
+            no_stream: false,
+            no_tools: false,
+            resume: None,
+            no_daemon: false,
+            idle_timeout: None,
+            record: None,
+            record_redact: false,
+            daemon_foreground: false,
+            command: None,
+        }
+    }
+
+    #[test]
+    fn daemon_routing_only_for_oneshot_prompts() {
+        let args = base_args();
+        assert!(!should_try_daemon(&args), "bare REPL must run inline");
+
+        let mut args_one = base_args();
+        args_one.prompt = Some("hello".into());
+        assert!(should_try_daemon(&args_one));
+
+        let mut args_resume = base_args();
+        args_resume.prompt = Some("hello".into());
+        args_resume.resume = Some("sess".into());
+        assert!(!should_try_daemon(&args_resume));
+
+        let mut args_record = base_args();
+        args_record.prompt = Some("hello".into());
+        args_record.record = Some("out.jsonl".into());
+        assert!(!should_try_daemon(&args_record));
+
+        let mut args_no_daemon = base_args();
+        args_no_daemon.prompt = Some("hello".into());
+        args_no_daemon.no_daemon = true;
+        assert!(!should_try_daemon(&args_no_daemon));
+
+        let mut args_no_stream = base_args();
+        args_no_stream.prompt = Some("hello".into());
+        args_no_stream.no_stream = true;
+        assert!(!should_try_daemon(&args_no_stream));
+    }
 }

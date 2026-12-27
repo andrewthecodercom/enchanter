@@ -236,21 +236,29 @@ The daemon listens on `~/.enchanter/sock` and writes its PID to
 `~/.enchanter/daemon.pid`. It auto-shuts down after 10 minutes of inactivity
 (configurable with `--idle-timeout`).
 
-**Auto-start:** when you run `enchanter -p "question"` and the daemon isn't
-running, Enchanter will start it automatically, wait for it to become ready,
-then send your request through it. This gets you fast responses with zero
-setup.
-
-**Fallback:** if the daemon can't be reached, Enchanter falls back to inline
-mode (current behavior). Use `--no-daemon` to skip the daemon entirely:
+**Auto-start and routing:** daemon mode is used for one-shot `-p` prompts.
+When you run `enchanter -p "question"` and the daemon isn't running, Enchanter
+starts it automatically, waits for it to become ready, then sends the request
+through it. Bare `enchanter` (interactive REPL), `--resume`, and `--record`
+sessions always run inline even if a daemon is running. Use `--no-daemon` to
+skip the daemon entirely:
 
 ```bash
 enchanter --no-daemon -p "quick question"
 ```
 
-The daemon communicates with clients as JSONL events over the Unix socket.
-Turns are currently buffered and relayed when complete; incremental token
-streaming through the daemon is not yet implemented.
+**Fallback and errors:** if connecting or sending the request fails before the
+request is written, Enchanter falls back to inline mode. Once the request has
+been sent, errors (including provider errors) exit non-zero instead of
+re-running the prompt through the daemon or inline. One Chat turn runs at a
+time; concurrent Chat requests receive a busy error while Ping/Status remain
+responsive. Daemon connections have read/write timeouts so a stalled client or
+server fails instead of hanging the CLI.
+
+The daemon streams responses as JSONL events over the Unix socket, so content
+and tool events arrive as they happen. SIGHUP performs a graceful
+restart/shutdown (cleanup + exit 0); start the daemon again to pick up changed
+config.
 
 ## Web UI
 

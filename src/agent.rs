@@ -171,6 +171,16 @@ pub struct ChatResult {
     pub tool_calls: usize,
 }
 
+/// Result of successfully spawning a streaming agent turn: the join handle
+/// (which yields the agent back) and the event receiver.
+pub type SpawnedTurn = (
+    tokio::task::JoinHandle<Result<AgentSession>>,
+    mpsc::UnboundedReceiver<Event>,
+);
+
+/// Failure to spawn a streaming turn, boxing the agent returned to the caller.
+pub type SpawnTurnFailure = Box<(AgentSession, anyhow::Error)>;
+
 /// Info about the session, for display and status reporting.
 #[allow(dead_code)]
 pub struct SessionInfo {
@@ -464,14 +474,20 @@ impl AgentSession {
     /// agent loop on a background task so events stream in real time.
     /// Returns the JoinHandle (which yields the AgentSession back when done)
     /// and the event receiver.
-    pub fn chat_events_spawned(
+    pub fn chat_events_spawned(self, user_prompt: &str) -> Result<SpawnedTurn> {
+        self.chat_events_spawned_with_approval(user_prompt, None, None)
+    }
+
+    /// Like [`Self::chat_events_spawned`], but returns the [`AgentSession`] back
+    /// in the error when the turn cannot be spawned (for example, if appending
+    /// the user message to the session file fails). Callers that keep a
+    /// long-lived agent (the daemon) use this so a spawn failure never loses
+    /// the session.
+    pub fn chat_events_spawned_recover(
         self,
         user_prompt: &str,
-    ) -> Result<(
-        tokio::task::JoinHandle<Result<AgentSession>>,
-        mpsc::UnboundedReceiver<Event>,
-    )> {
-        self.chat_events_spawned_with_approval(user_prompt, None, None)
+    ) -> std::result::Result<SpawnedTurn, SpawnTurnFailure> {
+        self.spawn_turn_events(Some(user_prompt), None, None)
     }
 
     /// Like [`Self::chat_events_spawned`], but wires up a tool-approval channel
@@ -480,60 +496,55 @@ impl AgentSession {
     /// and `approval_rx` are the two ends of the same unbounded channel; the
     /// receiver is consumed by the agent loop, the sender stays with the UI.
     pub fn chat_events_spawned_with_approval(
-        mut self,
+        self,
         user_prompt: &str,
         approval_tx: Option<mpsc::UnboundedSender<ApprovalDecision>>,
         approval_rx: Option<mpsc::UnboundedReceiver<ApprovalDecision>>,
-    ) -> Result<(
-        tokio::task::JoinHandle<Result<AgentSession>>,
-        mpsc::UnboundedReceiver<Event>,
-    )> {
-        self.approval_tx = approval_tx;
-        self.approval_rx = approval_rx;
-        let user_msg = Message::user(user_prompt);
-        self.session.append(&user_msg)?;
-        self.messages.push(user_msg);
-
-        let (tx, rx) = mpsc::unbounded_channel();
-        let handle = tokio::spawn(async move {
-            if let Err(e) = self.run_agent_loop_events(&tx).await {
-                let _ = tx.send(Event::Error {
-                    message: e.to_string(),
-                });
-            }
-            Ok(self)
-        });
-        Ok((handle, rx))
+    ) -> Result<SpawnedTurn> {
+        self.spawn_turn_events(Some(user_prompt), approval_tx, approval_rx)
+            .map_err(|failure| failure.1)
     }
 
     /// Start a retry and immediately return the event receiver, spawning the
     /// agent loop on a background task.
-    pub fn retry_events_spawned(
-        self,
-    ) -> Result<(
-        tokio::task::JoinHandle<Result<AgentSession>>,
-        mpsc::UnboundedReceiver<Event>,
-    )> {
+    pub fn retry_events_spawned(self) -> Result<SpawnedTurn> {
         self.retry_events_spawned_with_approval(None, None)
     }
 
     /// Like [`Self::retry_events_spawned`], but with a tool-approval channel
     /// wired up (see [`Self::chat_events_spawned_with_approval`]).
     pub fn retry_events_spawned_with_approval(
-        mut self,
+        self,
         approval_tx: Option<mpsc::UnboundedSender<ApprovalDecision>>,
         approval_rx: Option<mpsc::UnboundedReceiver<ApprovalDecision>>,
-    ) -> Result<(
-        tokio::task::JoinHandle<Result<AgentSession>>,
-        mpsc::UnboundedReceiver<Event>,
-    )> {
+    ) -> Result<SpawnedTurn> {
+        self.spawn_turn_events(None, approval_tx, approval_rx)
+            .map_err(|failure| failure.1)
+    }
+
+    /// Shared implementation for spawned chat/retry turns. On failure before
+    /// the task is spawned, the agent is returned to the caller.
+    fn spawn_turn_events(
+        mut self,
+        user_prompt: Option<&str>,
+        approval_tx: Option<mpsc::UnboundedSender<ApprovalDecision>>,
+        approval_rx: Option<mpsc::UnboundedReceiver<ApprovalDecision>>,
+    ) -> std::result::Result<SpawnedTurn, SpawnTurnFailure> {
         self.approval_tx = approval_tx;
         self.approval_rx = approval_rx;
-        let last_user_idx = self.messages.iter().rposition(|m| m.role == "user");
-        if let Some(idx) = last_user_idx
-            && idx + 1 < self.messages.len()
-        {
-            self.messages.truncate(idx + 1);
+        if let Some(user_prompt) = user_prompt {
+            let user_msg = Message::user(user_prompt);
+            if let Err(e) = self.session.append(&user_msg) {
+                return Err(Box::new((self, e)));
+            }
+            self.messages.push(user_msg);
+        } else {
+            let last_user_idx = self.messages.iter().rposition(|m| m.role == "user");
+            if let Some(idx) = last_user_idx
+                && idx + 1 < self.messages.len()
+            {
+                self.messages.truncate(idx + 1);
+            }
         }
         let (tx, rx) = mpsc::unbounded_channel();
         let handle = tokio::spawn(async move {
@@ -545,23 +556,6 @@ impl AgentSession {
             Ok(self)
         });
         Ok((handle, rx))
-    }
-
-    /// Start a chat, blocking until the entire agent loop completes.
-    /// All events are buffered in the returned receiver — no real-time streaming.
-    /// Daemon-only (Unix); web/REPL use `chat_events_spawned`.
-    #[cfg(unix)]
-    pub async fn chat_events(
-        &mut self,
-        user_prompt: &str,
-    ) -> Result<(ChatResult, mpsc::UnboundedReceiver<Event>)> {
-        let user_msg = Message::user(user_prompt);
-        self.session.append(&user_msg)?;
-        self.messages.push(user_msg);
-
-        let (tx, rx) = mpsc::unbounded_channel();
-        let result = self.run_agent_loop_events(&tx).await?;
-        Ok((result, rx))
     }
 
     /// Retry the last message, emitting events through a channel.

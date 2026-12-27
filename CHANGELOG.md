@@ -54,6 +54,17 @@ Security hardening, web lifecycle fixes, and memory data-loss fixes from the
 - Web session lifecycle uses one atomic `SessionState`; `/api/stop` keeps the
   server busy until cleanup, failed rebuilds recover, and memory/kstore/model
   snapshots stay synchronized across turns, stops, and resumes.
+- Daemon connections are handled as independent tasks with request-read and
+  event-write timeouts; Ping/Status stay responsive during a turn, and Chat
+  turns stream events in real time instead of buffering to completion.
+- Daemon/CLI requests now have client-side timeouts; `-p` is the only mode
+  routed through the daemon (REPL/`--resume`/`--record` run inline), daemon
+  errors exit non-zero, and prompts are never re-run inline after a request was
+  sent. Daemon system overrides are preserved when switching models.
+- Daemon lifecycle hardened: advisory spawn lock, stale-socket/PID cleanup
+  ownership, PID written after bind, verified PID fallback before SIGTERM, and
+  foreground intent passed via hidden argv flag instead of post-fork env
+  mutation. SIGHUP is documented/implemented as graceful restart/shutdown.
 - Memory summarization preserves entries on empty summarizer responses, keeps
   oversized entries unsummarized, and never silently drops entries below the
   summarization threshold; memory remove/replace reject empty inputs and work
@@ -79,6 +90,9 @@ Security hardening, web lifecycle fixes, and memory data-loss fixes from the
 - Tool approvals correlate decisions by a unique `approval_id`; stale or
   mismatched responses are ignored.
 - Web UI approval false-success and error/usage status clearing fixed.
+- REPL streaming timeout now aborts and awaits the turn instead of leaving it
+  running; spawn/join errors return cleanly without panicking; session-ID
+  truncation is UTF-8 safe.
 - README/CHANGELOG claims for replay, daemon streaming, REPL commands, and
   sandbox capabilities corrected to match the implementation.
 

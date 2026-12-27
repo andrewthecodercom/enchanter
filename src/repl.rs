@@ -16,11 +16,34 @@ use crate::agent::AgentSession;
 use crate::protocol::{ApprovalDecision, Event};
 use crate::status_bar;
 
+/// Per-event wait timeout for streaming replies.
+const STREAM_EVENT_TIMEOUT_SECS: u64 = 300;
+
 /// Action from parsing user input.
 enum Action {
     Send(String),
     Retry,
     Quit,
+}
+
+/// Input for a spawned agent turn.
+enum TurnInput<'a> {
+    Send(&'a str),
+    Retry,
+}
+
+/// Result of draining streaming events from an agent turn.
+#[derive(Debug, PartialEq, Eq)]
+enum StreamOutcome {
+    Done,
+    Closed,
+    AgentError(String),
+    Timeout,
+}
+
+/// Return the first 8 characters of a session ID (UTF-8 safe).
+pub(crate) fn short_session_id(id: &str) -> String {
+    id.chars().take(8).collect()
 }
 
 /// Run the interactive REPL. Returns the agent session so the caller can
@@ -42,7 +65,7 @@ pub async fn run_repl(agent: AgentSession) -> Result<AgentSession> {
     println!(
         "⟡ Enchanter v{}  session={}",
         env!("CARGO_PKG_VERSION"),
-        &session_id[..8.min(session_id.len())]
+        short_session_id(&session_id)
     );
     println!(
         "  model={} | provider={} | tools={} | /help for commands",
@@ -55,7 +78,10 @@ pub async fn run_repl(agent: AgentSession) -> Result<AgentSession> {
 
     loop {
         // Print status bar line above the prompt
-        draw_status_bar(agent.as_ref().unwrap());
+        let Some(current) = agent.as_ref() else {
+            return Err(anyhow::anyhow!("internal error: agent session unavailable"));
+        };
+        draw_status_bar(current);
 
         // Print prompt
         print!("⟩ ");
@@ -82,7 +108,9 @@ pub async fn run_repl(agent: AgentSession) -> Result<AgentSession> {
                 "/retry" => Action::Retry,
                 _ => {
                     // Slash commands that operate on &mut AgentSession
-                    let a = agent.as_mut().expect("agent must be Some when idle");
+                    let Some(a) = agent.as_mut() else {
+                        return Err(anyhow::anyhow!("internal error: agent session unavailable"));
+                    };
                     handle_slash_command(input, a);
                     continue;
                 }
@@ -96,68 +124,67 @@ pub async fn run_repl(agent: AgentSession) -> Result<AgentSession> {
                 break;
             }
             Action::Retry => {
-                let a = agent.take().expect("agent must be Some when idle");
-                let (approval_tx, approval_rx) =
-                    tokio::sync::mpsc::unbounded_channel::<ApprovalDecision>();
-                match a.retry_events_spawned_with_approval(
-                    Some(approval_tx.clone()),
-                    Some(approval_rx),
-                ) {
-                    Ok((handle, mut rx)) => {
-                        stream_events(&mut rx, approval_tx).await;
-                        match handle.await {
-                            Ok(Ok(returned_agent)) => {
-                                agent = Some(returned_agent);
-                            }
-                            Ok(Err(e)) => {
-                                eprintln!("✗ agent error: {}", e);
-                            }
-                            Err(e) => {
-                                eprintln!("✗ task join error: {}", e);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("✗ {}", e);
-                    }
-                }
+                let returned = execute_turn(agent.take(), TurnInput::Retry).await?;
+                agent = Some(returned);
             }
             Action::Send(msg) => {
-                let a = agent.take().expect("agent must be Some when idle");
-                let (approval_tx, approval_rx) =
-                    tokio::sync::mpsc::unbounded_channel::<ApprovalDecision>();
-                match a.chat_events_spawned_with_approval(
-                    &msg,
-                    Some(approval_tx.clone()),
-                    Some(approval_rx),
-                ) {
-                    Ok((handle, mut rx)) => {
-                        stream_events(&mut rx, approval_tx).await;
-                        match handle.await {
-                            Ok(Ok(returned_agent)) => {
-                                agent = Some(returned_agent);
-                            }
-                            Ok(Err(e)) => {
-                                eprintln!("✗ agent error: {}", e);
-                            }
-                            Err(e) => {
-                                eprintln!("✗ task join error: {}", e);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("✗ {}", e);
-                    }
-                }
+                let taken = agent.take();
+                let returned = execute_turn(taken, TurnInput::Send(&msg)).await?;
+                agent = Some(returned);
             }
         }
     }
 
     // Recover agent from Option
-    let agent = agent.unwrap_or_else(|| {
-        panic!("agent was not recovered from spawned task on exit");
-    });
+    let agent =
+        agent.ok_or_else(|| anyhow::anyhow!("agent was not recovered from spawned task"))?;
     Ok(agent)
+}
+
+/// Run one spawned turn to completion and recover the agent.
+///
+/// Returns an error (rather than leaving the REPL with no agent) if the turn
+/// cannot be spawned, times out, or the background task fails/panics.
+async fn execute_turn(agent: Option<AgentSession>, input: TurnInput<'_>) -> Result<AgentSession> {
+    let Some(agent_session) = agent else {
+        return Err(anyhow::anyhow!("agent session unavailable"));
+    };
+    let (approval_tx, approval_rx) = tokio::sync::mpsc::unbounded_channel::<ApprovalDecision>();
+    let spawned = match input {
+        TurnInput::Send(msg) => agent_session.chat_events_spawned_with_approval(
+            msg,
+            Some(approval_tx.clone()),
+            Some(approval_rx),
+        ),
+        TurnInput::Retry => agent_session
+            .retry_events_spawned_with_approval(Some(approval_tx.clone()), Some(approval_rx)),
+    };
+    let (handle, mut rx) =
+        spawned.map_err(|e| anyhow::anyhow!("failed to start agent turn: {}", e))?;
+
+    let outcome = stream_events(&mut rx, approval_tx).await;
+    match outcome {
+        StreamOutcome::Timeout => {
+            // Stop the background turn and wait for it to finish before
+            // returning, rather than leaving it running unobserved.
+            handle.abort();
+            let _ = handle.await;
+            return Err(anyhow::anyhow!(
+                "agent response timed out after {}s",
+                STREAM_EVENT_TIMEOUT_SECS
+            ));
+        }
+        StreamOutcome::AgentError(message) => {
+            eprintln!("✗ {}", message);
+        }
+        StreamOutcome::Done | StreamOutcome::Closed => {}
+    }
+
+    match handle.await {
+        Ok(Ok(returned)) => Ok(returned),
+        Ok(Err(e)) => Err(anyhow::anyhow!("agent error: {}", e)),
+        Err(e) => Err(anyhow::anyhow!("agent task join error: {}", e)),
+    }
 }
 
 /// Print the status bar line above the prompt.
@@ -178,9 +205,14 @@ fn draw_status_bar(agent: &AgentSession) {
 async fn stream_events(
     rx: &mut UnboundedReceiver<Event>,
     approval_tx: tokio::sync::mpsc::UnboundedSender<ApprovalDecision>,
-) {
+) -> StreamOutcome {
     loop {
-        match tokio::time::timeout(std::time::Duration::from_secs(300), rx.recv()).await {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(STREAM_EVENT_TIMEOUT_SECS),
+            rx.recv(),
+        )
+        .await
+        {
             Ok(Some(event)) => match event {
                 Event::Content { text } => {
                     print!("{}", text);
@@ -223,25 +255,23 @@ async fn stream_events(
                 Event::Done => {
                     println!();
                     println!();
-                    return;
+                    return StreamOutcome::Done;
                 }
                 Event::Error { message } => {
-                    eprintln!("✗ {}", message);
                     println!();
-                    return;
+                    return StreamOutcome::AgentError(message);
                 }
                 _ => {}
             },
             Ok(None) => {
                 // Channel closed
                 println!();
-                return;
+                return StreamOutcome::Closed;
             }
             Err(_) => {
-                // Timeout — extremely unlikely (5 min)
+                // No event within the timeout: the caller aborts the task.
                 println!();
-                println!("── response timeout ──");
-                return;
+                return StreamOutcome::Timeout;
             }
         }
     }
@@ -489,8 +519,7 @@ fn handle_slash_command(cmd: &str, agent: &mut AgentSession) {
                 } else {
                     println!("── sessions ──");
                     for s in &sessions {
-                        let short = if s.id.len() > 8 { &s.id[..8] } else { &s.id };
-                        println!("  {}  {} msgs", short, s.message_count);
+                        println!("  {}  {} msgs", short_session_id(&s.id), s.message_count);
                     }
                 }
             }
@@ -511,5 +540,27 @@ fn handle_slash_command(cmd: &str, agent: &mut AgentSession) {
                 eprintln!("✗ unknown command: {}", cmd);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_session_id_truncates_to_eight_chars() {
+        assert_eq!(short_session_id("abcdefghijkl"), "abcdefgh");
+        assert_eq!(short_session_id("abc"), "abc");
+        assert_eq!(short_session_id(""), "");
+    }
+
+    #[test]
+    fn short_session_id_is_utf8_safe() {
+        // 9 multibyte characters: byte slicing would panic or split chars.
+        let id = "ééééééééé";
+        let short = short_session_id(id);
+        assert_eq!(short.chars().count(), 8);
+        assert_eq!(short, "éééééééé");
+        assert!(id.starts_with(&short));
     }
 }
