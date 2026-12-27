@@ -836,9 +836,24 @@ fn tool_search_files(args: &Value, allowed_paths: &[PathBuf]) -> String {
     }
 }
 
+/// Format a directory path for use in a glob pattern. On Windows, strip the
+/// verbatim `\\?\` prefix that `canonicalize()` produces and normalize
+/// separators to `/` so the `glob` crate matches the directory correctly.
+fn glob_dir_string(dir: &str) -> String {
+    #[cfg(windows)]
+    {
+        let stripped = dir.strip_prefix(r"\\?\").unwrap_or(dir);
+        stripped.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        dir.to_string()
+    }
+}
+
 /// Walk directory for files matching a glob pattern, sorted by modification time.
 fn walk_files(dir: &str, pattern: &str, allowed_paths: &[PathBuf]) -> Result<Vec<String>, String> {
-    let escaped_dir = glob::Pattern::escape(dir);
+    let escaped_dir = glob::Pattern::escape(&glob_dir_string(dir));
     let glob = match glob::glob(&format!("{}/{}", escaped_dir, pattern)) {
         Ok(g) => g,
         Err(e) => return Err(format!("Invalid glob pattern '{}': {}", pattern, e)),
