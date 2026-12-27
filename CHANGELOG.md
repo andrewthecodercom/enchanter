@@ -83,6 +83,8 @@ Security hardening, web lifecycle fixes, and memory data-loss fixes from the
   recent turns when truncating.
 - Memory and knowledge stores write atomically (same-dir temp + fsync +
   rename, 0600) to avoid truncated files on crash.
+- CI macOS build/test and release jobs pinned to the Intel `macos-15-intel`
+  runner to avoid arm64 runner queue cancellations.
 - Memory summarization preserves entries on empty summarizer responses, keeps
   oversized entries unsummarized, and never silently drops entries below the
   summarization threshold; memory remove/replace reject empty inputs and work
