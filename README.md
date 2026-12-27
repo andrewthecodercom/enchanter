@@ -194,14 +194,12 @@ enchanter --record session.jsonl -p "Explain Rust ownership"
 enchanter replay session.jsonl
 ```
 
-`--swap-model`, `--exact`, and `--tools` are accepted by `enchanter replay`
-for forward compatibility, but replay is currently a viewer: it prints the
-recorded events and does not re-execute the model or tools.
+`enchanter replay` is a viewer: it prints the recorded events and does not
+re-execute the model or tools.
 
 Redaction is best-effort (common key/token formats); API keys and auth tokens
-should not be assumed to be reliably removed. `--record-redact` is reserved
-and currently does not add extra redaction beyond the built-in pass. Full
-interactive-session recording and deterministic replay are not yet implemented.
+should not be assumed to be reliably removed. Full interactive-session
+recording and deterministic replay are not yet implemented.
 
 ## Platform support
 
@@ -574,10 +572,11 @@ agent:
 can occur in a single session. When the limit is approached, a soft-limit
 nudge reminds the agent to wrap up. Set to `0` for unlimited. Default is 150.
 
-Memory entries are never dropped silently. At startup, once the entry count
-exceeds `max(max_entries, summarize_threshold)`, the oldest overflow is
-summarized via the model and trimmed toward `max_entries`; entries too large
-to summarize are kept intact, and an empty summarizer response leaves memory
+Memory entries are never dropped silently. At startup and on agent turns,
+once the entry count exceeds `max(max_entries, summarize_threshold)`, the
+oldest overflow is summarized via the model and trimmed toward `max_entries`;
+the system prompt is refreshed when memory changes. Entries too large to
+summarize are kept intact, and an empty summarizer response leaves memory
 unchanged. `memory remove`/`replace` reject empty search strings.
 
 The `context` block controls rolling compaction for long sessions. When the

@@ -47,6 +47,24 @@ const MAX_RESTARTS: u32 = 3;
 /// Cooldown after a failed restart before trying again.
 const RESTART_COOLDOWN: Duration = Duration::from_secs(2);
 
+/// Maximum HTTP MCP response body size (direct JSON or total SSE stream bytes).
+const MCP_HTTP_BODY_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum length of a single SSE line (including its trailing newline).
+const MCP_HTTP_SSE_MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// Maximum time to wait for an HTTP MCP notification POST.
+const MCP_HTTP_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum length of an MCP server name.
+const MCP_SERVER_NAME_MAX_LEN: usize = 64;
+
+/// Maximum length of a discovered MCP tool name.
+const MCP_TOOL_NAME_MAX_LEN: usize = 64;
+
+/// Maximum length of the combined `server__tool` prefixed tool name.
+const MCP_PREFIXED_TOOL_NAME_MAX_LEN: usize = 128;
+
 /// JSON-RPC request.
 #[derive(Serialize)]
 struct JsonRpcRequest {
@@ -90,6 +108,9 @@ pub struct McpToolDef {
 enum McpTransport {
     Stdio {
         child: Box<Child>,
+        /// Serializes request/response cycles and notifications per server so
+        /// concurrent calls cannot consume each other's responses.
+        io: Mutex<()>,
         stdin: Mutex<tokio::process::ChildStdin>,
         stdout: Mutex<BufReader<tokio::process::ChildStdout>>,
     },
@@ -197,6 +218,7 @@ async fn connect_stdio(name: &str, config: &McpServerConfig) -> Result<McpTransp
 
     Ok(McpTransport::Stdio {
         child: Box::new(child),
+        io: Mutex::new(()),
         stdin: Mutex::new(stdin),
         stdout: Mutex::new(BufReader::new(stdout)),
     })
@@ -257,7 +279,12 @@ impl McpTransport {
     /// Send a JSON-RPC request and wait for the matching response.
     async fn send_request(&self, server_name: &str, request: &JsonRpcRequest) -> Result<Value> {
         match self {
-            McpTransport::Stdio { stdin, stdout, .. } => {
+            McpTransport::Stdio {
+                io, stdin, stdout, ..
+            } => {
+                // Hold the io lock across the whole write+read cycle so another
+                // task's request cannot steal this request's response.
+                let _io = io.lock().await;
                 send_stdio(server_name, stdin, stdout, request).await
             }
             McpTransport::Http {
@@ -283,9 +310,10 @@ impl McpTransport {
         });
 
         match self {
-            McpTransport::Stdio { stdin, .. } => {
+            McpTransport::Stdio { io, stdin, .. } => {
                 let json = serde_json::to_string(&notification)
                     .context("serializing JSON-RPC notification")?;
+                let _io = io.lock().await;
                 let mut stdin = stdin.lock().await;
                 stdin
                     .write_all(json.as_bytes())
@@ -311,9 +339,10 @@ impl McpTransport {
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/json, text/event-stream");
 
-                // Attach session header if we have one
-                let sid = session_id.lock().await;
-                if let Some(ref sid_val) = *sid {
+                // Attach session header if we have one (clone so the session
+                // mutex is not held across the network await).
+                let sid = session_id.lock().await.clone();
+                if let Some(ref sid_val) = sid {
                     req = req.header("Mcp-Session-Id", sid_val.as_str());
                 }
 
@@ -321,7 +350,19 @@ impl McpTransport {
                     req = req.header(k.as_str(), v.as_str());
                 }
 
-                let resp = req.json(&notification).send().await.with_context(|| {
+                let resp = timeout(
+                    MCP_HTTP_NOTIFICATION_TIMEOUT,
+                    req.json(&notification).send(),
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "HTTP MCP notification to server '{}' timed out ({}s)",
+                        server_name,
+                        MCP_HTTP_NOTIFICATION_TIMEOUT.as_secs()
+                    )
+                })?
+                .with_context(|| {
                     format!("sending notification to HTTP MCP server '{}'", server_name)
                 })?;
                 // Notifications may return 202 or 200, both are fine
@@ -425,9 +466,41 @@ async fn send_stdio(
     }
 }
 
+/// Append `chunk` to `buffer`, failing if the total would exceed `max_bytes`.
+fn push_capped(buffer: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> Result<()> {
+    if buffer.len().saturating_add(chunk.len()) > max_bytes {
+        anyhow::bail!("response exceeds maximum of {} bytes", max_bytes);
+    }
+    buffer.extend_from_slice(chunk);
+    Ok(())
+}
+
 /// Send a JSON-RPC request via HTTP and parse the response.
 /// Handles both direct JSON responses and SSE-streamed responses.
+/// The whole operation (request send + body/SSE read) is bounded by
+/// `DISPATCH_TIMEOUT` so a server that sends headers then stalls the body
+/// cannot hang forever.
 async fn send_http(
+    client: &reqwest::Client,
+    url: &str,
+    session_id: &Mutex<Option<String>>,
+    headers: &[(String, String)],
+    request: &JsonRpcRequest,
+) -> Result<Value> {
+    timeout(
+        DISPATCH_TIMEOUT,
+        send_http_inner(client, url, session_id, headers, request),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "HTTP MCP request timed out ({}s)",
+            DISPATCH_TIMEOUT.as_secs()
+        )
+    })?
+}
+
+async fn send_http_inner(
     client: &reqwest::Client,
     url: &str,
     session_id: &Mutex<Option<String>>,
@@ -451,15 +524,21 @@ async fn send_http(
         req = req.header(k.as_str(), v.as_str());
     }
 
-    let resp = timeout(DISPATCH_TIMEOUT, req.json(request).send())
+    let resp = req
+        .json(request)
+        .send()
         .await
-        .with_context(|| {
-            format!(
-                "HTTP MCP request timed out ({}s)",
-                DISPATCH_TIMEOUT.as_secs()
-            )
-        })?
         .with_context(|| format!("sending request to HTTP MCP server at {}", url))?;
+
+    if let Some(len) = resp.content_length()
+        && len > MCP_HTTP_BODY_MAX_BYTES as u64
+    {
+        anyhow::bail!(
+            "HTTP MCP response body too large ({} bytes, limit {})",
+            len,
+            MCP_HTTP_BODY_MAX_BYTES
+        );
+    }
 
     let content_type = resp
         .headers()
@@ -480,11 +559,16 @@ async fn send_http(
         // SSE response: parse event stream for our response
         parse_sse_http_response(resp, request.id).await
     } else {
-        // Direct JSON response
-        let body = resp
-            .text()
-            .await
-            .context("reading HTTP MCP response body")?;
+        // Direct JSON response, read with a byte cap
+        use futures_util::StreamExt;
+        let mut body: Vec<u8> = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("reading HTTP MCP response body")?;
+            push_capped(&mut body, &chunk, MCP_HTTP_BODY_MAX_BYTES)
+                .context("reading HTTP MCP response body")?;
+        }
+        let body = String::from_utf8_lossy(&body);
 
         let response: JsonRpcResponse = serde_json::from_str(body.trim()).with_context(|| {
             format!(
@@ -510,8 +594,43 @@ async fn send_http(
     }
 }
 
+/// Parse one SSE line. Returns `Ok(Some(value))` when it carries the response
+/// matching `expected_id`, `Ok(None)` when the line is not our response (or is
+/// not JSON), and an error for a matching JSON-RPC error or `[DONE]`.
+fn parse_sse_line(line: &str, expected_id: u64) -> Result<Option<Value>> {
+    let line = line.trim();
+
+    // Accept both "data: payload" and the spec-legal "data:payload".
+    let Some(data) = line
+        .strip_prefix("data:")
+        .map(|s| s.strip_prefix(' ').unwrap_or(s))
+    else {
+        return Ok(None);
+    };
+
+    if data == "[DONE]" {
+        anyhow::bail!("HTTP MCP SSE stream ended without matching response");
+    }
+
+    if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(data) {
+        match response.id {
+            Some(resp_id) if resp_id == expected_id => {
+                if let Some(error) = response.error {
+                    anyhow::bail!("HTTP MCP server error: [{}] {}", error.code, error.message);
+                }
+                return Ok(Some(response.result.unwrap_or(Value::Null)));
+            }
+            Some(_) => return Ok(None), // different request id, skip
+            None => return Ok(None),    // notification, skip
+        }
+    }
+    // Non-JSON data line — skip
+    Ok(None)
+}
+
 /// Parse an SSE response from an HTTP MCP server, looking for the response
-/// matching our request ID.
+/// matching our request ID. Enforces a per-chunk timeout, a per-line cap, and a
+/// total streamed-byte cap so a server cannot stream unbounded data.
 async fn parse_sse_http_response(resp: reqwest::Response, expected_id: u64) -> Result<Value> {
     use futures_util::StreamExt;
 
@@ -521,43 +640,55 @@ async fn parse_sse_http_response(resp: reqwest::Response, expected_id: u64) -> R
     // (emoji, CJK, …) that straddle a chunk boundary. A UTF-8 multi-byte
     // sequence never contains a 0x0A byte, so line splitting on bytes is safe.
     let mut buffer: Vec<u8> = Vec::new();
+    let mut total_bytes: usize = 0;
 
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let next = timeout(DISPATCH_TIMEOUT, stream.next())
+            .await
+            .with_context(|| {
+                format!(
+                    "HTTP MCP SSE stream timed out waiting for chunk ({}s)",
+                    DISPATCH_TIMEOUT.as_secs()
+                )
+            })?;
+        let Some(chunk) = next else { break };
         let chunk = chunk.context("reading SSE stream chunk")?;
+
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        if total_bytes > MCP_HTTP_BODY_MAX_BYTES {
+            anyhow::bail!(
+                "HTTP MCP SSE stream exceeded maximum of {} bytes",
+                MCP_HTTP_BODY_MAX_BYTES
+            );
+        }
         buffer.extend_from_slice(&chunk);
 
         while let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = buffer.drain(..=newline_pos).collect();
-            let line = String::from_utf8_lossy(&line_bytes);
-            let line = line.trim();
-
-            // Accept both "data: payload" and the spec-legal "data:payload".
-            if let Some(data) = line
-                .strip_prefix("data:")
-                .map(|s| s.strip_prefix(' ').unwrap_or(s))
-            {
-                if data == "[DONE]" {
-                    anyhow::bail!("HTTP MCP SSE stream ended without matching response");
-                }
-
-                if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(data) {
-                    match response.id {
-                        Some(resp_id) if resp_id == expected_id => {
-                            if let Some(error) = response.error {
-                                anyhow::bail!(
-                                    "HTTP MCP server error: [{}] {}",
-                                    error.code,
-                                    error.message
-                                );
-                            }
-                            return Ok(response.result.unwrap_or(Value::Null));
-                        }
-                        Some(_) => continue, // different request id, skip
-                        None => continue,    // notification, skip
-                    }
-                }
-                // Non-JSON data line — skip
+            if line_bytes.len() > MCP_HTTP_SSE_MAX_LINE_BYTES {
+                anyhow::bail!(
+                    "HTTP MCP SSE line exceeded maximum of {} bytes",
+                    MCP_HTTP_SSE_MAX_LINE_BYTES
+                );
             }
+            let line = String::from_utf8_lossy(&line_bytes);
+            if let Some(value) = parse_sse_line(&line, expected_id)? {
+                return Ok(value);
+            }
+        }
+        if buffer.len() > MCP_HTTP_SSE_MAX_LINE_BYTES {
+            anyhow::bail!(
+                "HTTP MCP SSE line exceeded maximum of {} bytes",
+                MCP_HTTP_SSE_MAX_LINE_BYTES
+            );
+        }
+    }
+
+    // Process a final unterminated line at EOF.
+    if !buffer.is_empty() {
+        let line = String::from_utf8_lossy(&buffer);
+        if let Some(value) = parse_sse_line(&line, expected_id)? {
+            return Ok(value);
         }
     }
 
@@ -567,11 +698,113 @@ async fn parse_sse_http_response(resp: reqwest::Response, expected_id: u64) -> R
     );
 }
 
+// ── Name validation ───────────────────────────────────────────
+
+/// Validate an MCP server name. Server names become part of the prefixed tool
+/// name (`server__tool`) and `__` is reserved as the separator, so names must
+/// be non-empty, short, and use only ASCII alphanumerics, `_`, and `-`.
+fn validate_server_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        anyhow::bail!("MCP server name must not be empty");
+    }
+    if name.len() > MCP_SERVER_NAME_MAX_LEN {
+        anyhow::bail!(
+            "MCP server name '{}' is too long ({} bytes, limit {})",
+            name,
+            name.len(),
+            MCP_SERVER_NAME_MAX_LEN
+        );
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        anyhow::bail!(
+            "MCP server name '{}' contains invalid characters (allowed: ASCII letters, digits, '_' and '-')",
+            name
+        );
+    }
+    if name.contains("__") {
+        anyhow::bail!(
+            "MCP server name '{}' must not contain '__' (reserved server/tool separator)",
+            name
+        );
+    }
+    Ok(())
+}
+
+/// Validate a discovered MCP tool name. Permissive: rejects empty names,
+/// overlong names, and whitespace/control characters (which would break tool
+/// name handling), but allows the wider set of characters MCP servers use.
+fn validate_tool_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        anyhow::bail!("MCP tool name must not be empty");
+    }
+    if name.len() > MCP_TOOL_NAME_MAX_LEN {
+        anyhow::bail!(
+            "MCP tool name '{}' is too long ({} bytes, limit {})",
+            name,
+            name.len(),
+            MCP_TOOL_NAME_MAX_LEN
+        );
+    }
+    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!(
+            "MCP tool name '{}' contains whitespace or control characters",
+            name
+        );
+    }
+    Ok(())
+}
+
+/// Filter discovered tools for a server: drop invalid names, names whose
+/// `server__tool` prefixed form would be too long, and duplicate tool names,
+/// warning about each drop.
+fn filter_valid_tools(server_name: &str, tools: Vec<McpToolDef>) -> Vec<McpToolDef> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(tools.len());
+    for tool in tools {
+        if let Err(e) = validate_tool_name(&tool.name) {
+            eprintln!(
+                "{} MCP server '{}': skipping tool: {}",
+                "Warning:".yellow(),
+                server_name,
+                e
+            );
+            continue;
+        }
+        if server_name.len() + 2 + tool.name.len() > MCP_PREFIXED_TOOL_NAME_MAX_LEN {
+            eprintln!(
+                "{} MCP server '{}': skipping tool '{}': prefixed name '{}__{}' exceeds {} bytes",
+                "Warning:".yellow(),
+                server_name,
+                tool.name,
+                server_name,
+                tool.name,
+                MCP_PREFIXED_TOOL_NAME_MAX_LEN
+            );
+            continue;
+        }
+        if !seen.insert(tool.name.clone()) {
+            eprintln!(
+                "{} MCP server '{}': skipping duplicate tool '{}'",
+                "Warning:".yellow(),
+                server_name,
+                tool.name
+            );
+            continue;
+        }
+        out.push(tool);
+    }
+    out
+}
+
 // ── McpServer handshake ────────────────────────────────────────
 
 impl McpServer {
     /// Create a new server by connecting and performing the full handshake.
     async fn new(name: &str, config: &McpServerConfig) -> Result<Self> {
+        validate_server_name(name)?;
         let transport = connect_transport(name, config).await?;
 
         let mut server = Self {
@@ -651,7 +884,7 @@ impl McpServer {
             }
         };
 
-        server.tools = tools;
+        server.tools = filter_valid_tools(name, tools);
         Ok(server)
     }
 
@@ -1091,6 +1324,108 @@ mod tests {
             "${ENCHANTER_MCP_OVERLAY_TEST}"
         );
         unsafe { std::env::remove_var("ENCHANTER_MCP_OVERLAY_TEST") };
+    }
+
+    #[test]
+    fn validate_server_name_accepts_valid_names() {
+        assert!(validate_server_name("github").is_ok());
+        assert!(validate_server_name("my-server_1").is_ok());
+        assert!(validate_server_name(&"a".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn validate_server_name_rejects_invalid_names() {
+        assert!(validate_server_name("").is_err());
+        assert!(validate_server_name(&"a".repeat(65)).is_err());
+        assert!(validate_server_name("bad name").is_err());
+        assert!(validate_server_name("bad/name").is_err());
+        assert!(validate_server_name("bad.name").is_err());
+        assert!(validate_server_name("bad__name").is_err());
+        assert!(validate_server_name("näme").is_err());
+    }
+
+    #[test]
+    fn validate_tool_name_accepts_permissive_names() {
+        assert!(validate_tool_name("generate_blog_image").is_ok());
+        assert!(validate_tool_name("foo__bar").is_ok());
+        assert!(validate_tool_name("ns.tool-v2").is_ok());
+        assert!(validate_tool_name(&"t".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn validate_tool_name_rejects_invalid_names() {
+        assert!(validate_tool_name("").is_err());
+        assert!(validate_tool_name(&"t".repeat(65)).is_err());
+        assert!(validate_tool_name("has space").is_err());
+        assert!(validate_tool_name("has\nnewline").is_err());
+        assert!(validate_tool_name("has\ttab").is_err());
+        assert!(validate_tool_name("has\0nul").is_err());
+    }
+
+    fn tool(name: &str) -> McpToolDef {
+        McpToolDef {
+            name: name.to_string(),
+            description: String::new(),
+            input_schema: json!({}),
+        }
+    }
+
+    #[test]
+    fn filter_valid_tools_drops_invalid_and_duplicates() {
+        let tools = vec![
+            tool("good_one"),
+            tool(""),
+            tool("bad name"),
+            tool("good_one"),
+            tool("good_two"),
+        ];
+        let filtered = filter_valid_tools("srv", tools);
+        let names: Vec<&str> = filtered.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["good_one", "good_two"]);
+    }
+
+    #[test]
+    fn filter_valid_tools_enforces_prefixed_name_limit() {
+        let long_tool = "t".repeat(64);
+        // 60 + 2 + 64 = 126 <= 128, allowed.
+        let filtered = filter_valid_tools(&"s".repeat(60), vec![tool(&long_tool)]);
+        assert_eq!(filtered.len(), 1);
+        // 64 + 2 + 64 = 130 > 128, dropped.
+        let filtered = filter_valid_tools(&"s".repeat(64), vec![tool(&long_tool)]);
+        assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn push_capped_accepts_up_to_limit_and_rejects_over() {
+        let mut buf = Vec::new();
+        push_capped(&mut buf, b"hello", 5).unwrap();
+        assert_eq!(buf, b"hello");
+        let err = push_capped(&mut buf, b"!", 5).err().unwrap();
+        assert!(err.to_string().contains("maximum of 5 bytes"));
+        assert_eq!(buf, b"hello");
+        assert!(push_capped(&mut buf, b"", 5).is_ok());
+    }
+
+    #[test]
+    fn parse_sse_line_matches_response_and_skips_others() {
+        let matching = r#"data: {"jsonrpc":"2.0","id":7,"result":{"ok":true}}"#;
+        let value = parse_sse_line(matching, 7).unwrap().unwrap();
+        assert_eq!(value, json!({"ok": true}));
+        assert!(parse_sse_line(matching, 8).unwrap().is_none());
+        assert!(parse_sse_line("data:not json", 7).unwrap().is_none());
+        assert!(parse_sse_line(": comment", 7).unwrap().is_none());
+        let notif = r#"data:{"jsonrpc":"2.0","method":"x","params":{}}"#;
+        assert!(parse_sse_line(notif, 7).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_sse_line_errors_on_matching_error_and_done() {
+        let err_line = r#"data: {"jsonrpc":"2.0","id":7,"error":{"code":-1,"message":"boom"}}"#;
+        let err = parse_sse_line(err_line, 7).err().unwrap();
+        assert!(err.to_string().contains("boom"));
+        assert!(parse_sse_line(err_line, 8).unwrap().is_none());
+        let done = parse_sse_line("data: [DONE]", 7).err().unwrap();
+        assert!(done.to_string().contains("without matching response"));
     }
 
     #[tokio::test]

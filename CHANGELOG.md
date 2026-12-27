@@ -85,6 +85,17 @@ Security hardening, web lifecycle fixes, and memory data-loss fixes from the
   rename, 0600) to avoid truncated files on crash.
 - CI macOS build/test and release jobs pinned to the Intel `macos-15-intel`
   runner to avoid arm64 runner queue cancellations.
+- MCP HTTP requests/notifications and body/SSE reads are timeout- and
+  size-capped; stdio request/response cycles are serialized; invalid or
+  duplicate server/tool names are rejected or skipped with warnings.
+- Memory management also runs for the web agent and on agent turns, and the
+  system prompt is refreshed when managed memory changes (including the
+  persisted initial prompt).
+- Removed the no-op `--record-redact` flag and misleading replay execution
+  flags (`--swap-model`, `--exact`, `--tools`); replay is now explicitly
+  viewer-only and CLI Serve help reflects token/Host/Origin requirements.
+- Web server formats IPv6 literal host URLs/binds correctly and compares
+  auth tokens in constant time.
 - Memory summarization preserves entries on empty summarizer responses, keeps
   oversized entries unsummarized, and never silently drops entries below the
   summarization threshold; memory remove/replace reject empty inputs and work

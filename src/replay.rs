@@ -1,42 +1,19 @@
-//! Session replay — re-run recorded sessions with optional model swap or stubbed tools.
+//! Session replay — inspect a recorded JSONL session.
 //!
-//! Implements REQ-REP-001 through REQ-REP-006:
-//! - `enchanter replay <file.jsonl>` subcommand (REQ-REP-001)
-//! - `--swap-model <model>` flag for model substitution (REQ-REP-003)
-//! - `--exact` mode that errors on provider mismatch (REQ-REP-002)
-//! - `--tools live` (default) and `--tools stubbed` modes (REQ-REP-004, 005)
-//! - Diffable replay output against original recording (REQ-REP-006)
+//! `enchanter replay <file.jsonl>` prints a human-readable view of a recording
+//! (config snapshot, prompt layer hashes, messages, tool calls/results, memory
+//! writes, model changes, and session summary).
+//!
+//! This is a viewer/inspection tool only: it does not re-run the model or
+//! execute any tools.
 
 use anyhow::Result;
 use colored::Colorize;
 
 use crate::recorder::read_recording;
 
-/// Replay mode for tool execution during replay.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReplayToolMode {
-    /// Call tools live during replay (default).
-    Live,
-    /// Use recorded tool outputs for deterministic replay.
-    Stubbed,
-}
-
-/// Parse replay tool mode from string.
-pub fn parse_tools_mode(s: &str) -> Result<ReplayToolMode> {
-    match s.to_lowercase().as_str() {
-        "live" => Ok(ReplayToolMode::Live),
-        "stubbed" => Ok(ReplayToolMode::Stubbed),
-        _ => anyhow::bail!("Invalid tools mode: '{}'. Use 'live' or 'stubbed'.", s),
-    }
-}
-
-/// Replay a recorded session, printing events and optionally checking for exact model match.
-pub fn replay_session(
-    path: &std::path::Path,
-    swap_model: Option<&str>,
-    exact: bool,
-    tools_mode: &ReplayToolMode,
-) -> Result<()> {
+/// Display a recorded session by printing its events.
+pub fn replay_session(path: &std::path::Path) -> Result<()> {
     let events = read_recording(path)?;
 
     if events.is_empty() {
@@ -59,49 +36,12 @@ pub fn replay_session(
         .and_then(|e| e.payload.get("model"))
         .and_then(|v| v.as_str());
 
-    let _effective_model = swap_model
-        .map(|s| s.to_string())
-        .or_else(|| original_model.map(|s| s.to_string()))
-        .unwrap_or_else(|| "unknown".to_string());
-
-    // Exact mode check
-    if exact
-        && let Some(orig) = original_model
-        && let Some(swapped) = swap_model
-        && orig != swapped
-    {
-        anyhow::bail!(
-            "Exact mode: recorded model '{}' does not match --swap-model '{}'",
-            orig,
-            swapped
-        );
-    }
-
     println!(
         "  {} Original model: {}",
         "↳".dimmed(),
         original_model.unwrap_or("unknown")
     );
-    if let Some(swapped_model) = swap_model {
-        println!(
-            "  {} Swapped model:  {}",
-            "↳".dimmed(),
-            swapped_model.bright_yellow()
-        );
-    }
-    println!(
-        "  {} Tools mode:      {}",
-        "↳".dimmed(),
-        match tools_mode {
-            ReplayToolMode::Live => "live",
-            ReplayToolMode::Stubbed => "stubbed (deterministic)",
-        }
-    );
     println!();
-
-    // Replay events
-    let mut tool_results: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
 
     for event in &events {
         match event.event_type.as_str() {
@@ -175,9 +115,6 @@ pub fn replay_session(
                         tag,
                         event.seq
                     );
-                    if tools_mode == &ReplayToolMode::Stubbed {
-                        println!("    {} Stubbed: tool call not executed", "↳".dimmed());
-                    }
                 }
             }
             "tool_result" => {
@@ -192,25 +129,19 @@ pub fn replay_session(
                         .get("result")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    tool_results.insert(id.to_string(), result.to_string());
-
-                    if tools_mode == &ReplayToolMode::Stubbed {
-                        let icon = if is_error { "✗".red() } else { "✓".green() };
-                        let preview: String = result.chars().take(100).collect();
-                        // Compare in chars, matching the char-based preview
-                        // above (a byte-length check would tack on a spurious
-                        // "…" for any multi-byte output under 100 chars).
-                        println!(
-                            "    {} Result: {}{}",
-                            icon,
-                            preview.dimmed(),
-                            if result.chars().count() > 100 {
-                                "…"
-                            } else {
-                                ""
-                            }
-                        );
-                    }
+                    let icon = if is_error { "✗".red() } else { "✓".green() };
+                    let preview: String = result.chars().take(100).collect();
+                    println!(
+                        "    {} Result [{}]: {}{}",
+                        icon,
+                        id.dimmed(),
+                        preview.dimmed(),
+                        if result.chars().count() > 100 {
+                            "…"
+                        } else {
+                            ""
+                        }
+                    );
                 }
             }
             "memory_write" => {
@@ -248,33 +179,5 @@ pub fn replay_session(
         events.len()
     );
 
-    if tools_mode == &ReplayToolMode::Stubbed {
-        println!(
-            "{} {} tool results restored from recording.",
-            "↳".dimmed(),
-            tool_results.len()
-        );
-    }
-
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_tools_mode() {
-        assert_eq!(parse_tools_mode("live").unwrap(), ReplayToolMode::Live);
-        assert_eq!(
-            parse_tools_mode("stubbed").unwrap(),
-            ReplayToolMode::Stubbed
-        );
-        assert_eq!(parse_tools_mode("LIVE").unwrap(), ReplayToolMode::Live);
-        assert_eq!(
-            parse_tools_mode("STUBBED").unwrap(),
-            ReplayToolMode::Stubbed
-        );
-        assert!(parse_tools_mode("invalid").is_err());
-    }
 }

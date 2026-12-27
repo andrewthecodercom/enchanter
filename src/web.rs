@@ -169,6 +169,29 @@ impl IntoResponse for WebError {
 
 // ── Serve ─────────────────────────────────────────────────────
 
+/// Format `host:port` for URLs and socket addresses, bracketing bare IPv6
+/// literals (e.g. `::1` -> `[::1]:3005`); already-bracketed hosts pass through.
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]:{}", host, port)
+    } else {
+        format!("{}:{}", host, port)
+    }
+}
+
+/// Compare two strings in constant time with respect to their contents.
+/// A length mismatch returns false immediately.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
 /// Run the web server until the process exits (or the listener fails).
 #[expect(clippy::too_many_arguments)]
 #[cfg_attr(not(unix), allow(unused_variables))]
@@ -195,11 +218,11 @@ pub async fn serve(
         "⟡".bright_magenta().bold(),
         env!("CARGO_PKG_VERSION")
     );
+    let display_addr = format_host_port(&host, port);
     println!(
-        "  {} http://{}:{}  {}",
+        "  {} http://{}  {}",
         "URL:".dimmed(),
-        host,
-        port,
+        display_addr,
         "(Ctrl+C to stop)".dimmed()
     );
     println!(
@@ -240,7 +263,7 @@ pub async fn serve(
 
     #[cfg(unix)]
     if !no_browser {
-        let url = format!("http://{}:{}/", host, port);
+        let url = format!("http://{}/", format_host_port(&host, port));
         if std::env::consts::OS == "macos" {
             let _ = std::process::Command::new("open").arg(&url).spawn();
         } else if std::env::var("DISPLAY")
@@ -284,9 +307,9 @@ pub async fn serve(
     });
 
     let app = router(state);
-    let addr = format!("{}:{}", host, port);
+    let addr = format_host_port(&host, port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    eprintln!("{} Serving on http://{}:{}", "✓".green(), host, port);
+    eprintln!("{} Serving on http://{}", "✓".green(), addr);
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -436,7 +459,7 @@ fn check_auth(state: &WebState, headers: &HeaderMap) -> Result<(), WebError> {
     }
     let expected = state.auth_token.as_deref().unwrap_or("");
     match bearer_token(headers) {
-        Some(token) if token == expected => Ok(()),
+        Some(token) if constant_time_eq(token, expected) => Ok(()),
         _ => Err(WebError::new(StatusCode::UNAUTHORIZED, "unauthorized")),
     }
 }
@@ -456,7 +479,7 @@ fn check_stream_auth(
     let header_token = bearer_token(headers);
     let candidate = header_token.or(query_token);
     match candidate {
-        Some(token) if token == expected => Ok(()),
+        Some(token) if constant_time_eq(token, expected) => Ok(()),
         _ => Err(WebError::new(StatusCode::UNAUTHORIZED, "unauthorized")),
     }
 }
@@ -748,6 +771,9 @@ async fn api_chat_resume(
             ));
         }
     };
+    if let Err(e) = agent.manage_memory().await {
+        eprintln!("web: memory management: {}", e);
+    }
     agent.start_mcp().await;
     let history = history_from_messages(&agent.messages);
     let status = status_json(&agent);
@@ -1264,6 +1290,9 @@ async fn build_agent(state: &WebState) -> Result<AgentSession> {
             session_name: None,
         },
     )?;
+    if let Err(e) = agent.manage_memory().await {
+        eprintln!("web: memory management: {}", e);
+    }
     agent.session.append(&agent.messages[0])?;
     agent.start_mcp().await;
     Ok(agent)
@@ -1309,6 +1338,24 @@ mod tests {
             auth_token: None,
             bind_host: "127.0.0.1".into(),
         }
+    }
+
+    #[test]
+    fn format_host_port_brackets_ipv6_literals() {
+        assert_eq!(format_host_port("::1", 3005), "[::1]:3005");
+        assert_eq!(format_host_port("[::1]", 3005), "[::1]:3005");
+        assert_eq!(format_host_port("127.0.0.1", 3005), "127.0.0.1:3005");
+        assert_eq!(format_host_port("localhost", 3005), "localhost:3005");
+    }
+
+    #[test]
+    fn constant_time_eq_matches_and_rejects() {
+        assert!(constant_time_eq("secret", "secret"));
+        assert!(constant_time_eq("", ""));
+        assert!(!constant_time_eq("secret", "secreT"));
+        assert!(!constant_time_eq("secret", "secre"));
+        assert!(!constant_time_eq("secret", "secrett"));
+        assert!(!constant_time_eq("", "x"));
     }
 
     #[test]

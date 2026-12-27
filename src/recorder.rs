@@ -1,12 +1,15 @@
 //! Session recording — JSONL event recording for reproducible runs.
 //!
-//! Implements REQ-REC-001 through REQ-REC-006:
-//! - Full session recording to JSONL (REQ-REC-001)
-//! - Event envelope with type, sequence, timestamp, payload (REQ-REC-002)
-//! - Captures config, prompt hashes, messages, tool calls, model info (REQ-REC-003)
-//! - API key redaction by default (REQ-REC-004)
-//! - User-configurable field redaction via --record-redact (REQ-REC-005)
-//! - Schema versioning (REQ-REC-006)
+//! Each line is a JSON event envelope with a schema version, monotonically
+//! increasing sequence number, UTC timestamp, event type, and payload.
+//! Recorded events cover the config snapshot, prompt layer hashes, user and
+//! assistant messages, tool calls and results, memory writes, model changes,
+//! and session summaries.
+//!
+//! Sensitive text is redacted on a best-effort basis before writing: API keys
+//! and similar secret patterns are removed by `redact_secrets`. Recordings can
+//! still contain sensitive conversation or tool output, so on Unix the file is
+//! created (or tightened) owner-only with mode 0600.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -38,16 +41,13 @@ pub struct RecordEvent {
 pub struct Recorder {
     writer: std::io::BufWriter<std::fs::File>,
     seq: u64,
-    redact_fields: bool,
 }
 
 impl Recorder {
     /// Create a new recorder that writes to the given file path.
-    /// If redact_fields is true, additional user-specified fields are redacted
-    /// beyond the default API key redaction (REQ-REC-005).
     /// Recordings may contain sensitive conversation/tool data, so on Unix the
     /// file is created (or tightened) owner-only with mode 0600.
-    pub fn new(path: &Path, redact_fields: bool) -> Result<Self> {
+    pub fn new(path: &Path) -> Result<Self> {
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt;
@@ -67,7 +67,6 @@ impl Recorder {
         Ok(Self {
             writer: std::io::BufWriter::new(file),
             seq: 0,
-            redact_fields,
         })
     }
 
@@ -80,16 +79,10 @@ impl Recorder {
         chrono::Utc::now().to_rfc3339()
     }
 
-    /// Redact sensitive content if redaction is enabled.
+    /// Best-effort redaction of sensitive content (API keys and similar
+    /// secret patterns).
     fn redact(&self, text: &str) -> String {
-        let text = redact_secrets(text);
-        if self.redact_fields {
-            // Additional redaction: remove common patterns
-            // TODO: make this configurable in v1.0
-            text
-        } else {
-            text
-        }
+        redact_secrets(text)
     }
 
     /// Record a config snapshot event (REQ-REC-003).
@@ -247,7 +240,7 @@ mod tests {
     fn test_recorder_creates_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.jsonl");
-        let mut recorder = Recorder::new(&path, false).unwrap();
+        let mut recorder = Recorder::new(&path).unwrap();
 
         recorder
             .record_config_snapshot("test-model", "https://api.test.com", true, &[])
@@ -265,7 +258,7 @@ mod tests {
     fn test_recording_schema_version() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_schema.jsonl");
-        let mut recorder = Recorder::new(&path, false).unwrap();
+        let mut recorder = Recorder::new(&path).unwrap();
 
         recorder.record_user_message("test").unwrap();
 
@@ -279,7 +272,7 @@ mod tests {
     fn test_sequence_numbers_increase() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_seq.jsonl");
-        let mut recorder = Recorder::new(&path, false).unwrap();
+        let mut recorder = Recorder::new(&path).unwrap();
 
         recorder.record_user_message("first").unwrap();
         recorder.record_user_message("second").unwrap();
@@ -296,7 +289,7 @@ mod tests {
     fn test_api_keys_are_redacted() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_redact.jsonl");
-        let mut recorder = Recorder::new(&path, false).unwrap();
+        let mut recorder = Recorder::new(&path).unwrap();
 
         recorder
             .record_user_message("my api key is sk-1234567890abcdef1234567890")
@@ -310,7 +303,7 @@ mod tests {
     fn test_assistant_and_summary_are_redacted() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_redact_assistant.jsonl");
-        let mut recorder = Recorder::new(&path, false).unwrap();
+        let mut recorder = Recorder::new(&path).unwrap();
 
         recorder
             .record_assistant_response("here it is: sk-abcdef1234567890abcdef1234")
@@ -329,7 +322,7 @@ mod tests {
     fn test_tool_call_recording() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_tool.jsonl");
-        let mut recorder = Recorder::new(&path, false).unwrap();
+        let mut recorder = Recorder::new(&path).unwrap();
 
         recorder
             .record_tool_call(
@@ -350,7 +343,7 @@ mod tests {
     fn test_model_change_recording() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_model_change.jsonl");
-        let mut recorder = Recorder::new(&path, false).unwrap();
+        let mut recorder = Recorder::new(&path).unwrap();
 
         recorder.record_model_change("gpt-4", "qwen3").unwrap();
 
@@ -364,7 +357,7 @@ mod tests {
     fn test_prompt_hash_recording() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_hash.jsonl");
-        let mut recorder = Recorder::new(&path, false).unwrap();
+        let mut recorder = Recorder::new(&path).unwrap();
 
         recorder.record_prompt_hash("SOUL", "abc123").unwrap();
 
@@ -378,7 +371,7 @@ mod tests {
     fn test_read_recording_empty_lines() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_empty_lines.jsonl");
-        let mut recorder = Recorder::new(&path, false).unwrap();
+        let mut recorder = Recorder::new(&path).unwrap();
 
         recorder.record_user_message("first").unwrap();
         recorder.record_user_message("second").unwrap();
@@ -403,7 +396,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("perms.jsonl");
-        let _recorder = Recorder::new(&path, false).unwrap();
+        let _recorder = Recorder::new(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }

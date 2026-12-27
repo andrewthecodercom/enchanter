@@ -667,6 +667,40 @@ impl AgentSession {
         Ok(())
     }
 
+    /// Rebuild the system prompt from the current soul, memory, knowledge,
+    /// skills, and config unless an explicit `system_override` was supplied.
+    /// Only updates `messages[0]` when it is a system message.
+    pub fn refresh_system_prompt(&mut self) {
+        if self.system_override.is_some() {
+            return;
+        }
+        if self.messages.first().map(|m| m.role.as_str()) != Some("system") {
+            return;
+        }
+        let fresh = prompt::build_system_prompt_with_model(
+            &self.soul,
+            &self.memory,
+            &self.kstore,
+            &self.skills,
+            &self.config,
+            &self.resolved.model,
+        );
+        self.messages[0].content = Some(fresh);
+    }
+
+    /// Cap and summarize memory entries if the configured threshold is
+    /// exceeded, then refresh the system prompt when memory changed.
+    pub async fn manage_memory(&mut self) -> Result<()> {
+        let mem_config = self.config.memory_config().clone();
+        let before_len = self.memory.memory_entries.len();
+        let before_summary = self.memory.summary.clone();
+        self.memory.manage(&self.client, &mem_config).await?;
+        if self.memory.memory_entries.len() != before_len || self.memory.summary != before_summary {
+            self.refresh_system_prompt();
+        }
+        Ok(())
+    }
+
     /// Switch model/provider. Returns a description of the new model.
     pub fn switch_model(&mut self, name: &str) -> Result<String> {
         let new_resolved = self.config.resolve_provider(name).unwrap_or_else(|| {
@@ -785,6 +819,9 @@ impl AgentSession {
     /// Core agent loop: call model, handle tool_calls, with soft-limit nudging
     /// and a hard turn limit as a safety net (or unlimited when max_turns is None).
     async fn run_loop(&mut self, sink: EventSink) -> Result<ChatResult> {
+        if let Err(e) = self.manage_memory().await {
+            eprintln!("Warning: memory management: {}", e);
+        }
         let max_turns = self.config.max_turns();
         let soft_limit = self.config.soft_limit();
         let tools_payload = self.tools_payload();
@@ -1764,6 +1801,34 @@ mod tests {
         assert_eq!(session_name_from_id(&id).as_deref(), Some("enchanter_tui"));
         let bare = uuid::Uuid::new_v4().to_string();
         assert_eq!(session_name_from_id(&bare), None);
+    }
+
+    #[test]
+    fn refresh_system_prompt_updates_prompt_with_new_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = crate::session::Session::new_in_dir("m", dir.path(), None).unwrap();
+        let mut agent = test_agent(session, None);
+        agent.system_override = None;
+        agent.memory.memory_entries.push("remember the milk".into());
+
+        agent.refresh_system_prompt();
+
+        let prompt = agent.messages[0].content.as_deref().unwrap();
+        assert_ne!(prompt, "SYSTEM");
+        assert!(prompt.contains("remember the milk"), "prompt={prompt}");
+    }
+
+    #[test]
+    fn refresh_system_prompt_respects_system_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = crate::session::Session::new_in_dir("m", dir.path(), None).unwrap();
+        let mut agent = test_agent(session, None);
+        assert_eq!(agent.system_override.as_deref(), Some("SYSTEM"));
+        agent.memory.memory_entries.push("remember the milk".into());
+
+        agent.refresh_system_prompt();
+
+        assert_eq!(agent.messages[0].content.as_deref(), Some("SYSTEM"));
     }
 
     #[test]

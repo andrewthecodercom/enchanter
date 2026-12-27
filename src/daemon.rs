@@ -262,13 +262,13 @@ pub async fn run_daemon(idle_timeout_mins: Option<u64>) -> Result<()> {
     // Best-effort: query the provider for real context window sizes.
     agent.refresh_api_context_size().await;
 
-    agent.session.append(&agent.messages[0])?;
-
-    // Cap + summarize memory if needed
-    let mem_config = agent.config.memory_config().clone();
-    if let Err(e) = agent.memory.manage(&agent.client, &mem_config).await {
+    // Cap + summarize memory if needed, refreshing the system prompt before
+    // it is persisted to the session file.
+    if let Err(e) = agent.manage_memory().await {
         eprintln!("Warning: memory management: {}", e);
     }
+
+    agent.session.append(&agent.messages[0])?;
 
     eprintln!("Starting MCP servers...");
     agent.start_mcp().await;

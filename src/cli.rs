@@ -80,10 +80,6 @@ pub struct Args {
     #[arg(long)]
     pub record: Option<String>,
 
-    /// Additional field redaction in recordings (REQ-REC-005).
-    #[arg(long)]
-    pub record_redact: bool,
-
     /// Internal: run the daemon in the foreground (passed to the spawned
     /// daemon child via argv so we never mutate the environment after fork).
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -130,36 +126,31 @@ pub enum Commands {
         #[arg(long)]
         budget: bool,
     },
-    /// Replay a recorded session from a JSONL file
+    /// Replay a recorded session from a JSONL file (viewer only)
     Replay {
         /// Path to the JSONL recording file
         file: String,
-        /// Re-run with a different model while preserving harness inputs
-        #[arg(long)]
-        swap_model: Option<String>,
-        /// Error if the current provider/model doesn't match the recording
-        #[arg(long)]
-        exact: bool,
-        /// Tool execution mode: 'live' (default) or 'stubbed' (use recorded outputs)
-        #[arg(long, default_value = "live")]
-        tools: String,
     },
     /// List or show session history
     Sessions {
         /// Show a specific session by ID
         id: Option<String>,
     },
-    /// Start the local web chat UI (HTTP + SSE). Local development only — no
-    /// authentication, do not expose publicly.
+    /// Start the web chat UI (HTTP + SSE). Supports optional bearer-token auth
+    /// (non-loopback binds require a token); validates Host/Origin headers;
+    /// streaming endpoints also accept `?token=` for clients that cannot set
+    /// headers.
     Serve {
         /// Port to bind
         #[arg(long, default_value_t = 3005)]
         port: u16,
-        /// Address to bind. Defaults to loopback; the interface has no auth.
+        /// Address to bind. Defaults to loopback; non-loopback hosts require
+        /// --token (or web.auth_token).
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
-        /// Optional shared secret required by the web UI (Authorization: Bearer).
-        /// Default: disabled.
+        /// Optional shared secret required by the web UI (Authorization: Bearer;
+        /// streaming endpoints also accept `?token=`). Required for non-loopback
+        /// binds. Default: disabled (loopback only).
         #[arg(long, default_value = "")]
         token: String,
         /// Do not attempt to open a browser
@@ -382,6 +373,12 @@ pub async fn run(args: Args) -> Result<()> {
     // Best-effort: query the provider for real context window sizes.
     agent.refresh_api_context_size().await;
 
+    // Cap + summarize memory if needed, refreshing the system prompt before
+    // the initial prompt is persisted for new sessions.
+    if let Err(e) = agent.manage_memory().await {
+        eprintln!("{} memory management: {}", "Warning:".yellow(), e);
+    }
+
     // For new sessions, append the system prompt to the JSONL. For resumed
     // sessions, the old entries are already on disk — don't re-append the
     // system prompt (it would duplicate).
@@ -416,18 +413,12 @@ pub async fn run(args: Args) -> Result<()> {
         })?;
     }
 
-    // Cap + summarize memory if needed
-    let mem_config = agent.config.memory_config().clone();
-    if let Err(e) = agent.memory.manage(&agent.client, &mem_config).await {
-        eprintln!("{} memory management: {}", "Warning:".yellow(), e);
-    }
-
     // Start MCP servers
     agent.start_mcp().await;
 
     // Initialize recording if --record flag is set (REQ-REC-001)
     let mut recorder = if let Some(record_path) = &args.record {
-        let rec = Recorder::new(std::path::Path::new(record_path), args.record_redact)?;
+        let rec = Recorder::new(std::path::Path::new(record_path))?;
         Some(rec)
     } else {
         None
@@ -717,19 +708,30 @@ async fn handle_command(
 
             // Best-effort: query the provider for real context window sizes.
             agent.refresh_api_context_size().await;
+            // Cap + summarize memory before persisting the initial prompt so
+            // the session file captures the refreshed system prompt.
+            if let Err(e) = agent.manage_memory().await {
+                eprintln!("{} memory management: {}", "Warning:".yellow(), e);
+            }
             // For new sessions, append the system prompt to the JSONL.
             agent.session.append(&agent.messages[0])?;
             // Start MCP servers (mirrors the REPL path).
             agent.start_mcp().await;
 
+            // Snapshot post-management stores/model so the web state matches
+            // the agent it is hosting.
+            let web_memory = agent.memory.clone();
+            let web_kstore = agent.kstore.clone();
+            let web_resolved = agent.resolved.clone();
+
             crate::web::serve(
                 agent,
                 config.clone(),
                 soul.clone(),
-                memory.clone(),
-                kstore.clone(),
+                web_memory,
+                web_kstore,
                 skills.clone(),
-                resolved.clone(),
+                web_resolved,
                 host.clone(),
                 *port,
                 *no_browser,
@@ -901,16 +903,9 @@ async fn handle_command(
                 println!("{}", system_prompt);
             }
         }
-        Commands::Replay {
-            file,
-            swap_model,
-            exact,
-            tools,
-        } => {
+        Commands::Replay { file } => {
             let path = std::path::PathBuf::from(file);
-            let tools_mode =
-                crate::replay::parse_tools_mode(tools).map_err(|e| anyhow::anyhow!("{}", e))?;
-            crate::replay::replay_session(&path, swap_model.as_deref(), *exact, &tools_mode)?;
+            crate::replay::replay_session(&path)?;
         }
         Commands::Sessions { id } => match id {
             Some(session_id) => match Session::load(session_id) {
@@ -1155,7 +1150,6 @@ mod tests {
             no_daemon: false,
             idle_timeout: None,
             record: None,
-            record_redact: false,
             daemon_foreground: false,
             command: None,
         }
