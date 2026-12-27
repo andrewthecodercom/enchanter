@@ -483,6 +483,7 @@ impl AgentSession {
     /// the user message to the session file fails). Callers that keep a
     /// long-lived agent (the daemon) use this so a spawn failure never loses
     /// the session.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn chat_events_spawned_recover(
         self,
         user_prompt: &str,
