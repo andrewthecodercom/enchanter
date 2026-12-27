@@ -149,9 +149,6 @@ fn set_owner_only(path: &std::path::Path) {
     }
 }
 
-#[cfg(not(unix))]
-fn set_owner_only(_path: &std::path::Path) {}
-
 /// Write a YAML `Value` as a config file. Atomic: writes to `config.yaml.tmp`
 /// then renames. When the config contains an api_key, permissions are
 /// restricted to owner-only on Unix.
@@ -179,8 +176,7 @@ pub fn write_config_value(value: &serde_yaml::Value, path: &std::path::Path) -> 
         }
         #[cfg(not(unix))]
         {
-            std::fs::write(&tmp, &yaml)
-                .with_context(|| format!("writing {}", tmp.display()))?;
+            std::fs::write(&tmp, &yaml).with_context(|| format!("writing {}", tmp.display()))?;
         }
     } else {
         std::fs::write(&tmp, &yaml).with_context(|| format!("writing {}", tmp.display()))?;

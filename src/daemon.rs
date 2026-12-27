@@ -387,10 +387,7 @@ async fn handle_connection(
                 && let Err(e) = std::env::set_current_dir(dir)
             {
                 let err_event = Event::Error {
-                    message: format!(
-                        "Failed to change working directory to '{}': {}",
-                        dir, e
-                    ),
+                    message: format!("Failed to change working directory to '{}': {}", dir, e),
                 };
                 if let Ok(jsonl) = err_event.to_jsonl() {
                     let _ = writer.write_all(format!("{}\n", jsonl).as_bytes()).await;

@@ -204,7 +204,11 @@ pub fn replay_session(
                             "    {} Result: {}{}",
                             icon,
                             preview.dimmed(),
-                            if result.chars().count() > 100 { "…" } else { "" }
+                            if result.chars().count() > 100 {
+                                "…"
+                            } else {
+                                ""
+                            }
                         );
                     }
                 }
