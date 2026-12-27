@@ -850,6 +850,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn analyze_overlay_ignores_symlinked_entries() {
         let dir = tempfile::tempdir().unwrap();
@@ -858,24 +859,14 @@ mod tests {
         let outside = dir.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
 
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&outside, enchanter_dir.join("memories")).unwrap();
-            let f = dir.path().join("config.yaml");
-            std::fs::write(&f, "model: {}\n").unwrap();
-            std::os::unix::fs::symlink(&f, enchanter_dir.join("config.yaml")).unwrap();
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = &outside;
-        }
+        std::os::unix::fs::symlink(&outside, enchanter_dir.join("memories")).unwrap();
+        let f = dir.path().join("config.yaml");
+        std::fs::write(&f, "model: {}\n").unwrap();
+        std::os::unix::fs::symlink(&f, enchanter_dir.join("config.yaml")).unwrap();
 
         let overlay = analyze_overlay(&enchanter_dir);
-        #[cfg(unix)]
-        {
-            assert!(!overlay.has_memories);
-            assert!(!overlay.has_config);
-        }
+        assert!(!overlay.has_memories);
+        assert!(!overlay.has_config);
     }
 
     #[test]
