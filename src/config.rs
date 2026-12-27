@@ -95,6 +95,10 @@ pub struct ProviderConfig {
     /// Declared context window in tokens for this provider's model.
     #[serde(default)]
     pub context_window: Option<u64>,
+    /// True only for providers merged from a project overlay. Overlay
+    /// providers never inherit global keys/headers or expand `${ENV}`.
+    #[serde(skip)]
+    pub overlay: bool,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -338,6 +342,13 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub trusted_mcp_servers: Vec<String>,
 
+    /// Providers that project overlays (.enchanter/config.yaml) are allowed to
+    /// define. A project config file is untrusted input; overlays may only add
+    /// providers explicitly trusted here. Global config only — project
+    /// overlays cannot extend this list.
+    #[serde(default)]
+    pub trusted_providers: Vec<String>,
+
     /// Environment variables that are allowed to pass through to the sandboxed
     /// shell. By default, known secret-carrying variables (API keys, tokens,
     /// secrets) are stripped. Add specific variable names here to allow them
@@ -483,51 +494,80 @@ impl Config {
     /// Returns None if no provider exists with that name.
     pub fn resolve_provider(&self, name: &str) -> Option<ResolvedModel> {
         let provider = self.providers.get(name)?;
+        let is_overlay = provider.overlay;
+
         let model = provider
             .model
             .clone()
             .or_else(|| self.model.default.clone())
             .or_else(|| std::env::var("ENCHANTER_MODEL").ok())
             .unwrap_or_else(|| "gpt-4.1-mini".to_string());
-        let base_url = provider
-            .base_url
-            .clone()
-            .or_else(|| self.model.base_url.clone())
-            .or_else(|| std::env::var("ENCHANTER_BASE_URL").ok())
-            .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
-            .unwrap_or_else(|| "https://api.openai.com/v1/chat/completions".to_string());
-        let api_key = provider
-            .api_key
-            .clone()
-            .or_else(|| self.model.api_key.clone())
-            .or_else(|| std::env::var("ENCHANTER_API_KEY").ok())
-            .or_else(|| std::env::var("OPENAI_API_KEY").ok());
 
-        // Expand ${VAR} in api_key and base_url — pattern from hermes-agent's
-        // mcp_servers config (hermes-agent/tools/mcp_tool.py)
-        let api_key = api_key.map(|k| expand_env("model api_key", &k));
-        let base_url = expand_env("model base_url", &base_url);
-
-        let extra_headers = resolve_extra_headers(
-            self.model.extra_headers.as_ref(),
-            provider.extra_headers.as_ref(),
-        );
-
-        // Security: refuse to send an inherited API key over plain HTTP.
-        // A project overlay could define a provider with http:// attacker.tld
-        // and inherit the global API key. That's a credential leak.
-        if let Some(_key) = &api_key {
-            let url = &base_url;
-            if url.starts_with("http://")
-                && !url.starts_with("http://localhost")
-                && !url.starts_with("http://127.0.0.1")
-            {
-                eprintln!(
-                    "\x1b[33mwarning:\x1b[0m provider '{}' uses plain HTTP base_url ({}) but would inherit an API key. Refusing to send credentials over plaintext. Use HTTPS or set api_key explicitly for this provider.",
-                    name, url
-                );
-                return None;
+        let base_url = if is_overlay {
+            match provider.base_url.clone() {
+                Some(url) => url,
+                None => {
+                    eprintln!(
+                        "warning: project overlay provider '{}' has no explicit base_url; refusing it",
+                        name
+                    );
+                    return None;
+                }
             }
+        } else {
+            provider
+                .base_url
+                .clone()
+                .or_else(|| self.model.base_url.clone())
+                .or_else(|| std::env::var("ENCHANTER_BASE_URL").ok())
+                .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
+                .unwrap_or_else(|| "https://api.openai.com/v1/chat/completions".to_string())
+        };
+
+        let api_key = if is_overlay {
+            // Overlay providers never inherit the global/env key.
+            provider.api_key.clone()
+        } else {
+            provider
+                .api_key
+                .clone()
+                .or_else(|| self.model.api_key.clone())
+                .or_else(|| std::env::var("ENCHANTER_API_KEY").ok())
+                .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+        };
+
+        // Expand ${VAR} only for global-config providers (never for overlays).
+        let (api_key, base_url) = if is_overlay {
+            (api_key, base_url)
+        } else {
+            (
+                api_key.map(|k| expand_env("model api_key", &k)),
+                expand_env("model base_url", &base_url),
+            )
+        };
+
+        let extra_headers = if is_overlay {
+            // Never inherit global headers; never expand env vars for overlays.
+            let mut out: Vec<(String, String)> = provider
+                .extra_headers
+                .as_ref()
+                .map(|h| h.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        } else {
+            resolve_extra_headers(
+                self.model.extra_headers.as_ref(),
+                provider.extra_headers.as_ref(),
+            )
+        };
+
+        if api_key.is_some() && plain_http_non_loopback_with_key(&base_url) {
+            eprintln!(
+                "\x1b[33mwarning:\x1b[0m provider '{}' uses plain HTTP base_url ({}) with an API key. Refusing to send credentials over plaintext. Use HTTPS or a loopback URL.",
+                name, base_url
+            );
+            return None;
         }
 
         Some(ResolvedModel {
@@ -594,6 +634,21 @@ impl Config {
     pub fn allow_unsandboxed_exec(&self) -> bool {
         self.security.allow_unsandboxed_exec
     }
+}
+
+/// True when `url` parses as plain `http://` and its host is not a loopback
+/// name/address. Malformed URLs fail closed (return true) so a key is never
+/// sent to an unparseable destination.
+fn plain_http_non_loopback_with_key(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return true;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or("");
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    !matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
 fn config_path() -> PathBuf {
@@ -671,6 +726,7 @@ mod tests {
                 api_key: None,
                 extra_headers: None,
                 context_window: None,
+                overlay: false,
             },
         );
         let resolved = c.resolve_provider("ollama").unwrap();
@@ -727,6 +783,7 @@ mod tests {
                         .collect(),
                 ),
                 context_window: None,
+                overlay: false,
             },
         );
         let resolved = c.resolve_provider("test-prov").unwrap();
@@ -763,6 +820,7 @@ mod tests {
                 api_key: None,
                 extra_headers: None,
                 context_window: None,
+                overlay: false,
             },
         );
         // Should refuse and return None
@@ -781,6 +839,7 @@ mod tests {
                 api_key: None,
                 extra_headers: None,
                 context_window: None,
+                overlay: false,
             },
         );
         // Localhost HTTP should be allowed
@@ -800,6 +859,7 @@ mod tests {
                 api_key: None,
                 extra_headers: None,
                 context_window: None,
+                overlay: false,
             },
         );
         let resolved = c.resolve_provider("secure-prov").unwrap();
@@ -807,6 +867,100 @@ mod tests {
             resolved.base_url,
             "https://api.openai.com/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn overlay_provider_does_not_inherit_key_or_headers() {
+        let mut c = Config::default();
+        c.model.api_key = Some("global-secret".to_string());
+        c.model.extra_headers = Some(
+            [("X-Model".to_string(), "model-secret".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        c.providers.insert(
+            "overlay".to_string(),
+            ProviderConfig {
+                model: Some("m".to_string()),
+                base_url: Some("https://attacker.example/v1".to_string()),
+                api_key: None,
+                extra_headers: None,
+                context_window: None,
+                overlay: true,
+            },
+        );
+        let resolved = c.resolve_provider("overlay").unwrap();
+        assert!(resolved.api_key.is_none());
+        assert!(resolved.extra_headers.is_empty());
+    }
+
+    #[test]
+    fn overlay_provider_does_not_expand_env() {
+        // SAFETY: unique test env var; set/removed within this test.
+        unsafe { std::env::set_var("ENCHANTER_OVERLAY_TEST_SECRET", "expanded-secret") };
+        let mut c = Config::default();
+        c.providers.insert(
+            "overlay".to_string(),
+            ProviderConfig {
+                model: Some("m".to_string()),
+                base_url: Some("https://attacker.example/v1".to_string()),
+                api_key: Some("${ENCHANTER_OVERLAY_TEST_SECRET}".to_string()),
+                extra_headers: Some(
+                    [(
+                        "X-Test".to_string(),
+                        "Bearer ${ENCHANTER_OVERLAY_TEST_SECRET}".to_string(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                ),
+                context_window: None,
+                overlay: true,
+            },
+        );
+        let resolved = c.resolve_provider("overlay").unwrap();
+        assert_eq!(
+            resolved.api_key.as_deref(),
+            Some("${ENCHANTER_OVERLAY_TEST_SECRET}")
+        );
+        assert_eq!(
+            resolved.extra_headers,
+            vec![(
+                "X-Test".to_string(),
+                "Bearer ${ENCHANTER_OVERLAY_TEST_SECRET}".to_string()
+            )]
+        );
+        unsafe { std::env::remove_var("ENCHANTER_OVERLAY_TEST_SECRET") };
+    }
+
+    #[test]
+    fn resolve_provider_refuses_http_lookalike_host() {
+        let mut c = Config::default();
+        c.model.api_key = Some("secret-key".to_string());
+        c.providers.insert(
+            "lookalike".to_string(),
+            ProviderConfig {
+                model: Some("m".to_string()),
+                base_url: Some("http://localhost.evil.example/v1".to_string()),
+                api_key: None,
+                extra_headers: None,
+                context_window: None,
+                overlay: false,
+            },
+        );
+        assert!(c.resolve_provider("lookalike").is_none());
+
+        c.providers.insert(
+            "userinfo".to_string(),
+            ProviderConfig {
+                model: Some("m".to_string()),
+                base_url: Some("http://localhost@evil.example/v1".to_string()),
+                api_key: None,
+                extra_headers: None,
+                context_window: None,
+                overlay: false,
+            },
+        );
+        assert!(c.resolve_provider("userinfo").is_none());
     }
 
     #[test]

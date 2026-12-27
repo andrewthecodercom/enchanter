@@ -515,7 +515,7 @@
     rejectBtn.className = "reject";
     rejectBtn.textContent = "Reject";
 
-    const decide = (index, approve) => (e) => {
+    const decide = (approvalId, approve) => (e) => {
       approveBtn.disabled = true;
       rejectBtn.disabled = true;
       approveBtn.textContent = "…";
@@ -523,7 +523,7 @@
       fetch("/api/tool/approve", {
         method: "POST",
         headers: headersWithAuth({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ index: index, approve: approve }),
+        body: JSON.stringify({ approval_id: approvalId, approve: approve }),
       })
         .then((r) => {
           if (isUnauthorized(r)) { handleUnauthorized(); throw new Error("unauthorized"); }
@@ -545,8 +545,8 @@
         });
     };
 
-    approveBtn.addEventListener("click", decide(ev.index, true));
-    rejectBtn.addEventListener("click", decide(ev.index, false));
+    approveBtn.addEventListener("click", decide(ev.approval_id, true));
+    rejectBtn.addEventListener("click", decide(ev.approval_id, false));
     card.appendChild(approveBtn);
     card.appendChild(rejectBtn);
     body.appendChild(card);

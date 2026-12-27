@@ -16,7 +16,7 @@ use crate::kstore::KnowledgeStore;
 use crate::mcp::McpManager;
 use crate::memory::MemoryStore;
 use crate::prompt;
-use crate::protocol::Event;
+use crate::protocol::{ApprovalDecision, Event};
 use crate::session::Session;
 use crate::skills::SkillsIndex;
 use crate::soul::Soul;
@@ -148,9 +148,9 @@ pub struct AgentSession {
     /// `chat_events_spawned_with_approval` (not part of SessionOptions).
     /// `approval_tx` keeps the sender alive so the agent's receiver doesn't
     /// see a closed channel while the UI holds the other end.
-    pub approval_tx: Option<mpsc::UnboundedSender<bool>>,
+    pub approval_tx: Option<mpsc::UnboundedSender<ApprovalDecision>>,
     /// Receives the user's approve/reject decision for dangerous tool calls.
-    pub approval_rx: Option<mpsc::UnboundedReceiver<bool>>,
+    pub approval_rx: Option<mpsc::UnboundedReceiver<ApprovalDecision>>,
 }
 
 /// Runtime options for an agent session, separate from the loaded core state.
@@ -482,8 +482,8 @@ impl AgentSession {
     pub fn chat_events_spawned_with_approval(
         mut self,
         user_prompt: &str,
-        approval_tx: Option<mpsc::UnboundedSender<bool>>,
-        approval_rx: Option<mpsc::UnboundedReceiver<bool>>,
+        approval_tx: Option<mpsc::UnboundedSender<ApprovalDecision>>,
+        approval_rx: Option<mpsc::UnboundedReceiver<ApprovalDecision>>,
     ) -> Result<(
         tokio::task::JoinHandle<Result<AgentSession>>,
         mpsc::UnboundedReceiver<Event>,
@@ -521,8 +521,8 @@ impl AgentSession {
     /// wired up (see [`Self::chat_events_spawned_with_approval`]).
     pub fn retry_events_spawned_with_approval(
         mut self,
-        approval_tx: Option<mpsc::UnboundedSender<bool>>,
-        approval_rx: Option<mpsc::UnboundedReceiver<bool>>,
+        approval_tx: Option<mpsc::UnboundedSender<ApprovalDecision>>,
+        approval_rx: Option<mpsc::UnboundedReceiver<ApprovalDecision>>,
     ) -> Result<(
         tokio::task::JoinHandle<Result<AgentSession>>,
         mpsc::UnboundedReceiver<Event>,
@@ -881,7 +881,7 @@ impl AgentSession {
                 self.session.append(&assistant_msg)?;
                 self.messages.push(assistant_msg);
 
-                for (index, tc) in tool_calls.iter().enumerate() {
+                for tc in &tool_calls {
                     let tc_args: Value =
                         serde_json::from_str(&tc.function.arguments).unwrap_or(Value::Null);
                     let tool_name = &tc.function.name;
@@ -892,35 +892,30 @@ impl AgentSession {
                     // know what the agent is doing). Rejected calls never
                     // touch the cache or the activity-log guard.
                     if is_approval_required(self.config.security.require_tool_approval, tool_name) {
+                        let approval_id = uuid::Uuid::new_v4().to_string();
                         sink.send(Event::ToolApprovalRequired {
                             id: tc.id.clone(),
+                            approval_id: approval_id.clone(),
                             name: tool_name.clone(),
                             arguments: tc.function.arguments.clone(),
-                            index,
                         });
                         let output = match &mut self.approval_rx {
-                            Some(rx) => {
-                                match tokio::time::timeout(
-                                    tokio::time::Duration::from_secs(300),
-                                    rx.recv(),
-                                )
-                                .await
-                                {
-                                    Ok(Some(true)) => {
-                                        // Approved — fall through to normal dispatch below.
-                                        None
-                                    }
-                                    Ok(Some(false)) => {
-                                        Some("Error: tool call rejected by user".to_string())
-                                    }
-                                    Ok(None) => {
-                                        Some("Error: tool call rejected by user".to_string())
-                                    }
-                                    Err(_) => Some(
-                                        "Error: tool call timed out waiting for approval".to_string(),
-                                    ),
+                            Some(rx) => match wait_for_approval(
+                                rx,
+                                &approval_id,
+                                std::time::Duration::from_secs(300),
+                            )
+                            .await
+                            {
+                                Ok(true) => {
+                                    // Approved — fall through to normal dispatch below.
+                                    None
                                 }
-                            }
+                                Ok(false) => {
+                                    Some("Error: tool call rejected by user".to_string())
+                                }
+                                Err(msg) => Some(msg),
+                            },
                             None => Some(
                                 "Error: tool call requires approval but no approval channel is connected"
                                     .to_string(),
@@ -988,7 +983,7 @@ impl AgentSession {
                     sink.send(Event::Content { text: text.clone() });
                 }
                 if let Some(ref text) = content {
-                    self.session.append(&Message::assistant(text))?;
+                    record_final_assistant(&mut self.messages, &mut self.session, Some(text))?;
                 }
 
                 activity_log::log(ActivityEvent::TurnEnd {
@@ -1051,6 +1046,32 @@ impl EventSink {
     }
 }
 
+/// Wait for the user's decision for `approval_id`, ignoring decisions for any
+/// other approval request (stale or duplicate replies).
+async fn wait_for_approval(
+    rx: &mut mpsc::UnboundedReceiver<ApprovalDecision>,
+    approval_id: &str,
+    timeout: std::time::Duration,
+) -> Result<bool, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("Error: tool call timed out waiting for approval".to_string());
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(decision)) if decision.approval_id == approval_id => {
+                return Ok(decision.approve);
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => return Err("Error: tool call rejected by user".to_string()),
+            Err(_) => {
+                return Err("Error: tool call timed out waiting for approval".to_string());
+            }
+        }
+    }
+}
+
 /// Dispatch a tool call — built-in tools first, then MCP.
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_tool(
@@ -1093,6 +1114,22 @@ async fn dispatch_tool(
     } else {
         format!("Unknown tool: {}", name)
     }
+}
+
+/// Persist a final assistant text response and add it to the live message
+/// history. Both the session JSONL and `messages` must agree so the next model
+/// call sees the answer.
+fn record_final_assistant(
+    messages: &mut Vec<Message>,
+    session: &mut Session,
+    content: Option<&str>,
+) -> Result<()> {
+    if let Some(text) = content {
+        let assistant_msg = Message::assistant(text);
+        session.append(&assistant_msg)?;
+        messages.push(assistant_msg);
+    }
+    Ok(())
 }
 
 // ── Rolling-context compaction helpers (pure, unit-tested) ──────────
@@ -1351,5 +1388,78 @@ mod tests {
                 name
             );
         }
+    }
+
+    #[test]
+    fn final_assistant_response_is_recorded_and_pushed_to_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session =
+            crate::session::Session::new_in_dir("test-model", dir.path(), None).unwrap();
+        let mut messages = vec![Message::system("SYSTEM"), Message::user("question")];
+
+        record_final_assistant(&mut messages, &mut session, Some("final answer")).unwrap();
+
+        assert_eq!(messages.len(), 3);
+        let last = messages.last().unwrap();
+        assert_eq!(last.role, "assistant");
+        assert_eq!(last.content.as_deref(), Some("final answer"));
+
+        let entries = crate::session::Session::load_from_dir(session.id(), dir.path()).unwrap();
+        assert!(
+            entries.iter().any(|e| matches!(
+                e,
+                crate::session::SessionEntry::Assistant { content } if content == "final answer"
+            )),
+            "final assistant response must also be persisted to the session file"
+        );
+
+        // None content must not fabricate an empty assistant message.
+        let before = messages.len();
+        record_final_assistant(&mut messages, &mut session, None).unwrap();
+        assert_eq!(messages.len(), before);
+    }
+
+    #[tokio::test]
+    async fn wait_for_approval_ignores_stale_decision_ids() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(ApprovalDecision {
+            approval_id: "old".into(),
+            approve: true,
+        })
+        .unwrap();
+        tx.send(ApprovalDecision {
+            approval_id: "current".into(),
+            approve: false,
+        })
+        .unwrap();
+        let got = wait_for_approval(&mut rx, "current", std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(!got);
+    }
+
+    #[tokio::test]
+    async fn wait_for_approval_times_out_without_matching_id() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(ApprovalDecision {
+            approval_id: "old".into(),
+            approve: true,
+        })
+        .unwrap();
+        let _keep_tx = tx;
+        let err = wait_for_approval(&mut rx, "current", std::time::Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"), "got: {}", err);
+    }
+
+    #[tokio::test]
+    async fn wait_for_approval_closed_channel_rejects() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<ApprovalDecision>();
+        drop(tx);
+        let err = wait_for_approval(&mut rx, "id", std::time::Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(err.contains("rejected"), "got: {}", err);
     }
 }

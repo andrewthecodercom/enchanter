@@ -29,8 +29,9 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -40,7 +41,7 @@ use crate::api::TokenUsage;
 use crate::config::{Config, ResolvedModel};
 use crate::kstore::KnowledgeStore;
 use crate::memory::MemoryStore;
-use crate::protocol::Event;
+use crate::protocol::{ApprovalDecision, Event};
 use crate::session::{Session, SessionEntry};
 use crate::skills::SkillsIndex;
 use crate::soul::Soul;
@@ -69,13 +70,14 @@ struct WebState {
     /// Tool-approval channel for the in-flight turn, if any. `Some` while a
     /// turn is running with `security.require_tool_approval` enabled; the
     /// agent task holds the receiving end and POST /api/tool/approve sends
-    /// decisions here. Because the agent processes tool calls sequentially,
-    /// at most ONE approval is pending at a time — an extra bool just sits in
-    /// the channel and is consumed by the next approval wait.
-    approval_tx: Mutex<Option<mpsc::UnboundedSender<bool>>>,
+    /// decisions here. The agent correlates each decision by `approval_id`,
+    /// ignoring stale or duplicate replies.
+    approval_tx: Mutex<Option<mpsc::UnboundedSender<ApprovalDecision>>>,
     /// Optional shared secret for /api/* routes (`Authorization: Bearer`).
     /// Immutable after construction; None/Some("") = auth disabled.
     auth_token: Option<String>,
+    /// Host passed to `enchanter serve --host` (used by Host/Origin checks).
+    bind_host: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -109,7 +111,7 @@ struct TitleReq {
 
 #[derive(serde::Deserialize)]
 struct ToolApproveReq {
-    index: usize,
+    approval_id: String,
     approve: bool,
 }
 
@@ -186,6 +188,17 @@ pub async fn serve(
         .as_ref()
         .map(|t| !t.trim().is_empty())
         .unwrap_or(false);
+    let bind_norm = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    let bind_is_loopback = matches!(bind_norm.as_str(), "localhost" | "127.0.0.1" | "::1");
+    if !bind_is_loopback && !auth_enabled {
+        anyhow::bail!(
+            "Refusing to bind non-loopback host '{}' without a web auth token. Pass --token or configure web.auth_token.",
+            host
+        );
+    }
     if auth_enabled {
         println!(
             "  {} {}",
@@ -238,6 +251,7 @@ pub async fn serve(
         resources: Mutex::new(json!({ "skills": skills_json, "mcp": [] })),
         approval_tx: Mutex::new(None),
         auth_token,
+        bind_host: host.clone(),
     });
 
     let app = router(state);
@@ -246,6 +260,97 @@ pub async fn serve(
     eprintln!("{} Serving on http://{}:{}", "✓".green(), host, port);
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Extract just the hostname from a Host header value or authority string
+/// (strips port and IPv6 brackets, lowercases).
+fn host_only(raw_authority: &str) -> Option<String> {
+    let raw = raw_authority.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let host = if let Some(rest) = raw.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        raw.split(':').next().unwrap_or("")
+    };
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() { None } else { Some(host) }
+}
+
+/// Extract the lowercased `host[:port]` authority from an Origin header
+/// (`scheme://authority[/...]`). Returns None for "null" or malformed origins.
+fn origin_authority(origin: &str) -> Option<String> {
+    let (_, rest) = origin.split_once("://")?;
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, a)| a)
+        .unwrap_or(authority);
+    let authority = authority.trim().to_ascii_lowercase();
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority)
+    }
+}
+
+fn host_is_allowed(state: &WebState, host_name: &str) -> bool {
+    if matches!(host_name, "localhost" | "127.0.0.1" | "::1") {
+        return true;
+    }
+    let bind = state
+        .bind_host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    if matches!(bind.as_str(), "0.0.0.0" | "::" | "") {
+        // Wildcard bind is only allowed with auth enabled (checked at startup);
+        // allow LAN hostnames/IPs when a token is required on every /api/* call.
+        return auth_enabled(state);
+    }
+    host_name == bind
+}
+
+/// Middleware: reject missing/foreign Host headers, cross-site requests
+/// (Sec-Fetch-Site), and cross-origin requests whose Origin authority differs
+/// from the Host header. Protects against DNS rebinding and CSRF.
+async fn host_origin_guard(
+    State(state): State<Arc<WebState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    let Some(host_header) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+    else {
+        return WebError::new(StatusCode::BAD_REQUEST, "missing Host header").into_response();
+    };
+    let Some(host_name) = host_only(&host_header) else {
+        return WebError::new(StatusCode::BAD_REQUEST, "invalid Host header").into_response();
+    };
+    if !host_is_allowed(&state, &host_name) {
+        return WebError::new(StatusCode::FORBIDDEN, "host not allowed").into_response();
+    }
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        let site = site.trim().to_ascii_lowercase();
+        if site != "same-origin" && site != "none" {
+            return WebError::new(StatusCode::FORBIDDEN, "cross-site request denied")
+                .into_response();
+        }
+    }
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        let Some(origin_auth) = origin_authority(origin) else {
+            return WebError::new(StatusCode::FORBIDDEN, "origin not allowed").into_response();
+        };
+        if origin_auth != host_header {
+            return WebError::new(StatusCode::FORBIDDEN, "origin not allowed").into_response();
+        }
+    }
+    next.run(request).await
 }
 
 fn router(state: Arc<WebState>) -> Router {
@@ -265,7 +370,11 @@ fn router(state: Arc<WebState>) -> Router {
         .route("/api/clear", post(api_clear))
         .route("/api/stop", post(api_stop))
         .route("/api/tool/approve", post(api_tool_approve))
-        .with_state(state)
+        .with_state(state.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            host_origin_guard,
+        ))
 }
 
 fn short_provider(base_url: &str) -> String {
@@ -742,23 +851,29 @@ async fn api_tool_approve(
     Json(req): Json<ToolApproveReq>,
 ) -> Result<Json<Value>, WebError> {
     check_auth(&state, &headers)?;
+    let approval_id = req.approval_id;
+    let approve = req.approve;
+    if approval_id.trim().is_empty() {
+        return Err(WebError::new(
+            StatusCode::BAD_REQUEST,
+            "approval_id is required",
+        ));
+    }
     let approval_tx = {
         let guard = state.approval_tx.lock().await;
         guard.clone()
     };
     match approval_tx {
         Some(tx) => {
-            // The agent consumes exactly one bool on its next approval wait;
-            // an extra one (e.g. after a timeout) just sits in the channel
-            // and is consumed by the next approval. `index` is the pending
-            // tool call's position in the turn's tool_calls array; it is
-            // validated in the UI (buttons disable after one click), so we
-            // don't resequence here — the sequential agent loop makes stale
-            // indices harmless.
-            let _ = tx.send(req.approve);
-            Ok(Json(
-                json!({ "ok": true, "approved": req.approve, "index": req.index }),
-            ))
+            let _ = tx.send(ApprovalDecision {
+                approval_id: approval_id.clone(),
+                approve,
+            });
+            Ok(Json(json!({
+                "ok": true,
+                "approved": approve,
+                "approval_id": approval_id
+            })))
         }
         None => Err(WebError::new(
             StatusCode::CONFLICT,
@@ -850,7 +965,8 @@ async fn spawn_turn(
         // the sender to the approval endpoint; the receiver goes into the
         // agent task. Otherwise the turn runs with no approval channel.
         let handle_and_rx = if agent.config.security.require_tool_approval {
-            let (approval_tx, approval_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+            let (approval_tx, approval_rx) =
+                tokio::sync::mpsc::unbounded_channel::<ApprovalDecision>();
             *state2.approval_tx.lock().await = Some(approval_tx.clone());
             match &prompt {
                 Some(prompt) => agent.chat_events_spawned_with_approval(
@@ -996,6 +1112,7 @@ mod tests {
             resources: Mutex::new(json!({ "skills": [], "mcp": [] })),
             approval_tx: Mutex::new(None),
             auth_token: None,
+            bind_host: "127.0.0.1".into(),
         }
     }
 
@@ -1153,6 +1270,7 @@ mod tests {
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/")
+                    .header("Host", "localhost")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -1170,6 +1288,7 @@ mod tests {
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/api/models")
+                    .header("Host", "localhost")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -1192,6 +1311,7 @@ mod tests {
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/api/status")
+                    .header("Host", "localhost")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -1213,6 +1333,7 @@ mod tests {
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/api/status")
+                    .header("Host", "localhost")
                     .header("Authorization", "Bearer wrong")
                     .body(axum::body::Body::empty())
                     .unwrap(),
@@ -1226,6 +1347,7 @@ mod tests {
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/api/status")
+                    .header("Host", "localhost")
                     .header("Authorization", "Bearer secret")
                     .body(axum::body::Body::empty())
                     .unwrap(),
@@ -1244,6 +1366,7 @@ mod tests {
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/api/status")
+                    .header("Host", "localhost")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -1263,6 +1386,94 @@ mod tests {
             .oneshot(
                 axum::http::Request::builder()
                     .uri("/")
+                    .header("Host", "localhost")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn router_rejects_missing_host_header() {
+        use tower::ServiceExt;
+        let app = router(Arc::new(test_state()));
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/status")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn router_rejects_foreign_host() {
+        use tower::ServiceExt;
+        let app = router(Arc::new(test_state()));
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/status")
+                    .header("Host", "evil.example:3005")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn router_rejects_cross_site_and_foreign_origin() {
+        use tower::ServiceExt;
+        let app = router(Arc::new(test_state()));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/clear")
+                    .header("Host", "localhost")
+                    .header("Sec-Fetch-Site", "cross-site")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/clear")
+                    .header("Host", "127.0.0.1:3005")
+                    .header("Origin", "http://evil.example")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn router_allows_same_origin_request() {
+        use tower::ServiceExt;
+        let app = router(Arc::new(test_state()));
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/status")
+                    .header("Host", "127.0.0.1:3005")
+                    .header("Origin", "http://127.0.0.1:3005")
+                    .header("Sec-Fetch-Site", "same-origin")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )

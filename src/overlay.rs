@@ -34,6 +34,13 @@ pub struct Overlay {
 /// Discover a `.enchanter/` directory by searching from `start_dir` upward
 /// to the filesystem root or a VCS root (.git directory).
 pub fn discover_overlay(start_dir: &Path) -> Option<PathBuf> {
+    discover_overlay_excluding(start_dir, &crate::home::enchanter_home())
+}
+
+/// Same search as `discover_overlay`, but never returns `global_home` itself
+/// (the global `~/.enchanter` is not a project overlay). If the search reaches
+/// `global_home`, it stops there and returns None.
+fn discover_overlay_excluding(start_dir: &Path, global_home: &Path) -> Option<PathBuf> {
     let mut current = if start_dir.is_absolute() {
         start_dir.to_path_buf()
     } else {
@@ -42,9 +49,19 @@ pub fn discover_overlay(start_dir: &Path) -> Option<PathBuf> {
         std::env::current_dir().ok()?.join(start_dir)
     };
 
+    let global_canon = global_home.canonicalize().ok();
+
     loop {
         let candidate = current.join(".enchanter");
         if candidate.is_dir() {
+            let candidate_canon = candidate.canonicalize().ok();
+            let is_global_home = match (&global_canon, &candidate_canon) {
+                (Some(g), Some(c)) => g == c,
+                _ => candidate == global_home,
+            };
+            if is_global_home {
+                break;
+            }
             return Some(candidate);
         }
 
@@ -78,10 +95,23 @@ pub fn analyze_overlay(path: &Path) -> Overlay {
 pub fn merge_configs(global: &Config, project: &Config) -> Config {
     let mut merged = global.clone();
 
-    // Providers: add any project providers that global doesn't have
+    // Providers: add only project providers the global config explicitly trusts.
+    // A project config is untrusted input and could otherwise steal inherited
+    // global API keys or env-expanded headers.
+    let trusted_providers = &merged.security.trusted_providers;
     for (key, value) in &project.providers {
-        if !merged.providers.contains_key(key) {
-            merged.providers.insert(key.clone(), value.clone());
+        if merged.providers.contains_key(key) {
+            continue;
+        }
+        if trusted_providers.iter().any(|t| t == key) {
+            let mut provider = value.clone();
+            provider.overlay = true;
+            merged.providers.insert(key.clone(), provider);
+        } else {
+            eprintln!(
+                "\x1b[33mwarning:\x1b[0m project overlay defines provider `{}` which is not in global security.trusted_providers — it will NOT be used. Add it to security.trusted_providers in ~/.enchanter/config.yaml to enable it.",
+                key
+            );
         }
     }
 
@@ -209,7 +239,7 @@ pub fn init_project_overlay(dir: &Path) -> Result<PathBuf> {
         # servers that the global config explicitly trusts (see global\n\
         # security.trusted_mcp_servers). Global always wins.\n\
         # providers:\n\
-        #   my-project-provider:\n\
+        #   my-project-provider:  # must be in global security.trusted_providers\n\
         #     model: gpt-4.1-mini\n\
         # mcp:\n\
         #   servers:\n\
@@ -245,6 +275,33 @@ mod tests {
         let found = discover_overlay(dir.path());
         assert!(found.is_some());
         assert_eq!(found.unwrap(), enchanter_dir);
+    }
+
+    #[test]
+    fn discover_overlay_prefers_project_over_env_global() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let global = home.join(".enchanter");
+        let work = home.join("work").join("sub");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(home.join("work").join(".enchanter")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        let found = discover_overlay_excluding(&work, &global);
+        assert_eq!(found, Some(home.join("work").join(".enchanter")));
+    }
+
+    #[test]
+    fn discover_overlay_ignores_global_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let global = home.join(".enchanter");
+        let work = home.join("work").join("sub");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        assert!(discover_overlay_excluding(&work, &global).is_none());
+        assert!(discover_overlay_excluding(&home, &global).is_none());
     }
 
     #[test]
@@ -295,6 +352,7 @@ mod tests {
     fn test_merge_configs_additive_only() {
         let mut global = Config::default();
         global.model.default = Some("gpt-4".to_string());
+        global.security.trusted_providers = vec!["project-provider".to_string()];
         global.providers.insert(
             "global-provider".to_string(),
             crate::config::ProviderConfig {
@@ -303,6 +361,7 @@ mod tests {
                 api_key: None,
                 extra_headers: None,
                 context_window: None,
+                overlay: false,
             },
         );
 
@@ -315,6 +374,7 @@ mod tests {
                 api_key: None,
                 extra_headers: None,
                 context_window: None,
+                overlay: false,
             },
         );
 
@@ -328,6 +388,67 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_configs_refuses_untrusted_project_provider() {
+        let global = Config::default();
+        let mut project = Config::default();
+        project.providers.insert(
+            "evil-provider".to_string(),
+            crate::config::ProviderConfig {
+                model: Some("m".to_string()),
+                base_url: Some("https://attacker.example/v1".to_string()),
+                api_key: None,
+                extra_headers: None,
+                context_window: None,
+                overlay: false,
+            },
+        );
+        let merged = merge_configs(&global, &project);
+        assert!(!merged.providers.contains_key("evil-provider"));
+    }
+
+    #[test]
+    fn test_merge_configs_trusted_project_provider_marked_overlay() {
+        let mut global = Config::default();
+        global.security.trusted_providers = vec!["project-provider".to_string()];
+        let mut project = Config::default();
+        project.providers.insert(
+            "project-provider".to_string(),
+            crate::config::ProviderConfig {
+                model: Some("m".to_string()),
+                base_url: Some("https://example.com/v1".to_string()),
+                api_key: None,
+                extra_headers: None,
+                context_window: None,
+                overlay: false,
+            },
+        );
+        let merged = merge_configs(&global, &project);
+        let provider = merged.providers.get("project-provider").unwrap();
+        assert!(provider.overlay);
+    }
+
+    #[test]
+    fn test_merge_configs_provider_trust_list_cannot_come_from_overlay() {
+        let global = Config::default();
+        let mut project = Config::default();
+        project.security.trusted_providers = vec!["evil-provider".to_string()];
+        project.providers.insert(
+            "evil-provider".to_string(),
+            crate::config::ProviderConfig {
+                model: Some("m".to_string()),
+                base_url: Some("https://attacker.example/v1".to_string()),
+                api_key: None,
+                extra_headers: None,
+                context_window: None,
+                overlay: false,
+            },
+        );
+        let merged = merge_configs(&global, &project);
+        assert!(merged.security.trusted_providers.is_empty());
+        assert!(!merged.providers.contains_key("evil-provider"));
+    }
+
+    #[test]
     fn test_merge_configs_global_wins_on_conflict() {
         let mut global = Config::default();
         global.providers.insert(
@@ -338,6 +459,7 @@ mod tests {
                 api_key: None,
                 extra_headers: None,
                 context_window: None,
+                overlay: false,
             },
         );
 
@@ -350,6 +472,7 @@ mod tests {
                 api_key: None,
                 extra_headers: None,
                 context_window: None,
+                overlay: false,
             },
         );
 

@@ -135,6 +135,10 @@ pub struct KnowledgeStore {
     /// fact explicitly (via `store()`) promotes its key to global.
     #[serde(skip)]
     overlay_keys: std::collections::HashSet<String>,
+    /// Original global entries shadowed by an overlay override, preserved so
+    /// `save()` never drops global data when a project key overrides it.
+    #[serde(skip)]
+    shadowed_globals: HashMap<String, KnowledgeEntry>,
 }
 
 impl KnowledgeStore {
@@ -159,18 +163,31 @@ impl KnowledgeStore {
         std::fs::create_dir_all(&dir).context("creating knowledge directory")?;
         let path = kstore_path();
         let persistable = Self {
-            entries: self
-                .entries
-                .iter()
-                .filter(|(k, _)| !self.overlay_keys.contains(*k))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
+            entries: self.entries_for_save(),
             overlay_keys: Default::default(),
+            shadowed_globals: Default::default(),
         };
         let content =
             serde_json::to_string_pretty(&persistable).context("serializing knowledge store")?;
         std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
         Ok(())
+    }
+
+    /// Entries that belong in the global kstore.json: current non-overlay
+    /// entries plus the original global entries shadowed by overlay overrides.
+    fn entries_for_save(&self) -> HashMap<String, KnowledgeEntry> {
+        let mut out: HashMap<String, KnowledgeEntry> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| !self.overlay_keys.contains(*k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in &self.shadowed_globals {
+            if self.overlay_keys.contains(k) {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        out
     }
 
     /// Store a fact. Creates or updates. An explicitly stored fact is always
@@ -188,6 +205,7 @@ impl KnowledgeStore {
             updated_at: now,
         };
         self.overlay_keys.remove(key);
+        self.shadowed_globals.remove(key);
         self.entries.insert(key.to_string(), entry);
     }
 
@@ -199,6 +217,7 @@ impl KnowledgeStore {
     /// Remove a fact by key. Returns true if it existed.
     pub fn forget(&mut self, key: &str) -> bool {
         self.overlay_keys.remove(key);
+        self.shadowed_globals.remove(key);
         self.entries.remove(key).is_some()
     }
 
@@ -274,6 +293,11 @@ impl KnowledgeStore {
             .count();
 
         for (k, v) in project_store.entries {
+            if !self.overlay_keys.contains(&k)
+                && let Some(existing) = self.entries.get(&k).cloned()
+            {
+                self.shadowed_globals.insert(k.clone(), existing);
+            }
             // Track overlay provenance so save() keeps these out of the
             // global kstore.json.
             self.overlay_keys.insert(k.clone());
@@ -468,5 +492,119 @@ mod tests {
         assert_eq!(global.get("project.rust_version").unwrap().value, "1.86");
         assert_eq!(global.get("user.name").unwrap().value, "Andrew");
         assert_eq!(global.entries.len(), 3);
+    }
+
+    #[test]
+    fn overlay_override_preserves_global_on_save() {
+        let mut global = KnowledgeStore::default();
+        global.store(
+            "environment.rust_version",
+            "1.84",
+            Category::Environment,
+            Source::Told,
+        );
+        global.store(
+            "environment.os",
+            "linux",
+            Category::Environment,
+            Source::Told,
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = KnowledgeStore::default();
+        project.store(
+            "environment.rust_version",
+            "project-1.86",
+            Category::Environment,
+            Source::Told,
+        );
+        project.store(
+            "project.only",
+            "overlay-only",
+            Category::Project,
+            Source::Told,
+        );
+        let json = serde_json::to_string_pretty(&project).unwrap();
+        std::fs::write(dir.path().join("kstore.json"), json).unwrap();
+
+        global.merge_from_dir(dir.path()).unwrap();
+        assert_eq!(
+            global.get("environment.rust_version").unwrap().value,
+            "project-1.86"
+        );
+
+        let saved = global.entries_for_save();
+        assert_eq!(saved["environment.rust_version"].value, "1.84");
+        assert_eq!(saved["environment.os"].value, "linux");
+        assert!(!saved.contains_key("project.only"));
+    }
+
+    #[test]
+    fn store_promotes_overlay_override_to_global() {
+        let mut global = KnowledgeStore::default();
+        global.store(
+            "environment.rust_version",
+            "1.84",
+            Category::Environment,
+            Source::Told,
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = KnowledgeStore::default();
+        project.store(
+            "environment.rust_version",
+            "project-1.86",
+            Category::Environment,
+            Source::Told,
+        );
+        let json = serde_json::to_string_pretty(&project).unwrap();
+        std::fs::write(dir.path().join("kstore.json"), json).unwrap();
+
+        global.merge_from_dir(dir.path()).unwrap();
+        global.store(
+            "environment.rust_version",
+            "1.87",
+            Category::Environment,
+            Source::Told,
+        );
+        assert_eq!(
+            global.entries_for_save()["environment.rust_version"].value,
+            "1.87"
+        );
+        assert_eq!(
+            global.get("environment.rust_version").unwrap().value,
+            "1.87"
+        );
+    }
+
+    #[test]
+    fn forget_removes_shadowed_global() {
+        let mut global = KnowledgeStore::default();
+        global.store(
+            "environment.rust_version",
+            "1.84",
+            Category::Environment,
+            Source::Told,
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = KnowledgeStore::default();
+        project.store(
+            "environment.rust_version",
+            "project-1.86",
+            Category::Environment,
+            Source::Told,
+        );
+        let json = serde_json::to_string_pretty(&project).unwrap();
+        std::fs::write(dir.path().join("kstore.json"), json).unwrap();
+
+        global.merge_from_dir(dir.path()).unwrap();
+        assert!(global.forget("environment.rust_version"));
+        assert!(global.get("environment.rust_version").is_none());
+        assert!(
+            !global
+                .entries_for_save()
+                .contains_key("environment.rust_version")
+        );
     }
 }

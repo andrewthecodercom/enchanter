@@ -58,12 +58,10 @@ pub enum Event {
     /// execution (only emitted when security.require_tool_approval is true).
     ToolApprovalRequired {
         id: String,
+        /// Unique id for this approval request; decisions must echo it.
+        approval_id: String,
         name: String,
         arguments: String,
-        /// Position of the tool call within the current turn's tool_calls
-        /// array (0-based), used by the web UI to correlate an approval
-        /// response with the tool call that prompted it.
-        index: usize,
     },
     /// A tool call has completed with a result.
     ToolResult { id: String, content: String },
@@ -101,6 +99,14 @@ pub enum Event {
     },
     /// An error occurred.
     Error { message: String },
+}
+
+/// A user's decision for one pending tool-approval request, correlated by
+/// `approval_id` with `Event::ToolApprovalRequired`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalDecision {
+    pub approval_id: String,
+    pub approve: bool,
 }
 
 // ── Serialization helpers ──────────────────────────────────────
@@ -277,9 +283,9 @@ mod tests {
     fn tool_approval_required_event_roundtrip() {
         let event = Event::ToolApprovalRequired {
             id: "call_1".into(),
+            approval_id: "appr_1".into(),
             name: "exec_command".into(),
             arguments: r#"{"command":"rm -rf /tmp/x"}"#.into(),
-            index: 2,
         };
         let jsonl = event.to_jsonl().unwrap();
         assert!(jsonl.contains(r#""type":"tool_approval_required""#));
@@ -287,14 +293,14 @@ mod tests {
         match decoded {
             Event::ToolApprovalRequired {
                 id,
+                approval_id,
                 name,
                 arguments,
-                index,
             } => {
                 assert_eq!(id, "call_1");
+                assert_eq!(approval_id, "appr_1");
                 assert_eq!(name, "exec_command");
                 assert_eq!(arguments, r#"{"command":"rm -rf /tmp/x"}"#);
-                assert_eq!(index, 2);
             }
             _ => panic!("expected ToolApprovalRequired variant"),
         }
@@ -447,7 +453,7 @@ mod tests {
                 "tool_call",
             ),
             (
-                r#"{"type":"tool_approval_required","id":"1","name":"exec_command","arguments":"{}","index":0}"#,
+                r#"{"type":"tool_approval_required","id":"1","approval_id":"appr_1","name":"exec_command","arguments":"{}"}"#,
                 "tool_approval_required",
             ),
             (

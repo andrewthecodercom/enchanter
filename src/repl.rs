@@ -13,7 +13,7 @@ use anyhow::Result;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::agent::AgentSession;
-use crate::protocol::Event;
+use crate::protocol::{ApprovalDecision, Event};
 use crate::status_bar;
 
 /// Action from parsing user input.
@@ -97,7 +97,8 @@ pub async fn run_repl(agent: AgentSession) -> Result<AgentSession> {
             }
             Action::Retry => {
                 let a = agent.take().expect("agent must be Some when idle");
-                let (approval_tx, approval_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+                let (approval_tx, approval_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<ApprovalDecision>();
                 match a.retry_events_spawned_with_approval(
                     Some(approval_tx.clone()),
                     Some(approval_rx),
@@ -123,7 +124,8 @@ pub async fn run_repl(agent: AgentSession) -> Result<AgentSession> {
             }
             Action::Send(msg) => {
                 let a = agent.take().expect("agent must be Some when idle");
-                let (approval_tx, approval_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+                let (approval_tx, approval_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<ApprovalDecision>();
                 match a.chat_events_spawned_with_approval(
                     &msg,
                     Some(approval_tx.clone()),
@@ -175,7 +177,7 @@ fn draw_status_bar(agent: &AgentSession) {
 /// channel just goes unused.
 async fn stream_events(
     rx: &mut UnboundedReceiver<Event>,
-    approval_tx: tokio::sync::mpsc::UnboundedSender<bool>,
+    approval_tx: tokio::sync::mpsc::UnboundedSender<ApprovalDecision>,
 ) {
     loop {
         match tokio::time::timeout(std::time::Duration::from_secs(300), rx.recv()).await {
@@ -193,9 +195,12 @@ async fn stream_events(
                     println!("  ⟩ {}", name);
                 }
                 Event::ToolApprovalRequired {
-                    name, arguments, ..
+                    approval_id,
+                    name,
+                    arguments,
+                    ..
                 } => {
-                    prompt_approval(approval_tx.clone(), &name, &arguments).await;
+                    prompt_approval(approval_tx.clone(), &approval_id, &name, &arguments).await;
                 }
                 Event::ToolResult { id: _, content } => {
                     for line in content.lines().take(5) {
@@ -247,7 +252,8 @@ async fn stream_events(
 /// arguments, then loops until the user answers `y`/`Y` (approve) or anything
 /// else (reject). If the channel is gone the decision defaults to reject.
 async fn prompt_approval(
-    approval_tx: tokio::sync::mpsc::UnboundedSender<bool>,
+    approval_tx: tokio::sync::mpsc::UnboundedSender<ApprovalDecision>,
+    approval_id: &str,
     name: &str,
     arguments: &str,
 ) {
@@ -270,7 +276,10 @@ async fn prompt_approval(
         let mut line = String::new();
         if io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
             // EOF — reject so the agent doesn't hang forever.
-            let _ = approval_tx.send(false);
+            let _ = approval_tx.send(ApprovalDecision {
+                approval_id: approval_id.to_string(),
+                approve: false,
+            });
             return;
         }
         let trimmed = line.trim();
@@ -278,11 +287,17 @@ async fn prompt_approval(
             continue;
         }
         if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
-            let _ = approval_tx.send(true);
+            let _ = approval_tx.send(ApprovalDecision {
+                approval_id: approval_id.to_string(),
+                approve: true,
+            });
             return;
         }
         println!("  Rejected.");
-        let _ = approval_tx.send(false);
+        let _ = approval_tx.send(ApprovalDecision {
+            approval_id: approval_id.to_string(),
+            approve: false,
+        });
         return;
     }
 }

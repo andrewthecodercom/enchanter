@@ -73,29 +73,16 @@ fn path_is_allowed(resolved_path: &Path, allowed: &[PathBuf]) -> bool {
 fn resolve_and_validate(path_str: &str, allowed: &[PathBuf]) -> Result<PathBuf, String> {
     let expanded = shellexpand::tilde(path_str).to_string();
     let path = PathBuf::from(&expanded);
-
-    // Canonicalize if it exists; for new files, canonicalize the parent
-    let resolved = if path.exists() {
-        path.canonicalize().unwrap_or(path)
-    } else if let Some(parent) = path.parent()
-        && parent.exists()
-    {
-        let canonical_parent = parent
-            .canonicalize()
-            .unwrap_or_else(|_| parent.to_path_buf());
-        canonical_parent.join(path.file_name().unwrap_or_default())
+    let absolute = if path.is_absolute() {
+        path
     } else {
-        // Path doesn't exist and neither does its parent — just use as-is
-        // but resolve relative paths against CWD
-        if path.is_relative() {
-            std::env::current_dir().unwrap_or_default().join(&path)
-        } else {
-            path
-        }
+        std::env::current_dir()
+            .map_err(|e| format!("Error resolving path '{}': {}", path_str, e))?
+            .join(&path)
     };
 
-    // Reject any path that contains '..' components to prevent directory traversal
-    if resolved
+    // Reject any path that contains '..' components before touching the filesystem.
+    if absolute
         .components()
         .any(|c| matches!(c, Component::ParentDir))
     {
@@ -105,13 +92,66 @@ fn resolve_and_validate(path_str: &str, allowed: &[PathBuf]) -> Result<PathBuf, 
         ));
     }
 
-    if path_is_allowed(&resolved, allowed) {
-        Ok(resolved)
-    } else {
-        Err(format!(
-            "Access denied: path '{}' is outside allowed directories",
-            path_str
-        ))
+    // Walk up from the full path using lstat (symlink_metadata) until an
+    // existing ancestor is found. Canonicalize that ancestor (rejecting
+    // dangling symlinks and escapes outside allowed_paths), then append the
+    // missing trailing components. Missing components do not exist, so they
+    // cannot be existing symlinks.
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut existing = absolute.as_path();
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(_) => {
+                let canonical = existing.canonicalize().map_err(|_| {
+                    format!(
+                        "Access denied: path '{}' is or traverses a dangling symlink",
+                        path_str
+                    )
+                })?;
+                if !path_is_allowed(&canonical, allowed) {
+                    return Err(format!(
+                        "Access denied: path '{}' is outside allowed directories",
+                        path_str
+                    ));
+                }
+                if !missing.is_empty() && !canonical.is_dir() {
+                    return Err(format!(
+                        "Access denied: path '{}' has a non-directory existing ancestor",
+                        path_str
+                    ));
+                }
+                let mut resolved = canonical;
+                for part in missing.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name() else {
+                    return Err(format!(
+                        "Access denied: path '{}' could not be resolved",
+                        path_str
+                    ));
+                };
+                missing.push(name.to_os_string());
+                let Some(parent) = existing.parent() else {
+                    return Err(format!(
+                        "Access denied: path '{}' could not be resolved",
+                        path_str
+                    ));
+                };
+                if parent == existing {
+                    return Err(format!(
+                        "Access denied: path '{}' could not be resolved",
+                        path_str
+                    ));
+                }
+                existing = parent;
+            }
+            Err(e) => {
+                return Err(format!("Error resolving path '{}': {}", path_str, e));
+            }
+        }
     }
 }
 
@@ -665,6 +705,10 @@ fn tool_edit_file(args: &Value, allowed_paths: &[PathBuf]) -> String {
     }
 }
 
+fn glob_pattern_is_safe(pattern: &str) -> bool {
+    !pattern.contains('/') && !pattern.contains('\\') && !pattern.contains("..")
+}
+
 fn tool_search_files(args: &Value, allowed_paths: &[PathBuf]) -> String {
     let pattern = match args.get("pattern").and_then(|v| v.as_str()) {
         Some(p) => p,
@@ -672,7 +716,7 @@ fn tool_search_files(args: &Value, allowed_paths: &[PathBuf]) -> String {
     };
 
     // Reject patterns that contain path separators or '..' to prevent directory traversal
-    if pattern.contains('/') || pattern.contains('\\') || pattern.contains("..") {
+    if !glob_pattern_is_safe(pattern) {
         return "Error: pattern must not contain '/', '\\\\', or '..'".to_string();
     }
 
@@ -682,6 +726,11 @@ fn tool_search_files(args: &Value, allowed_paths: &[PathBuf]) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("content");
     let file_glob = args.get("file_glob").and_then(|v| v.as_str());
+    if let Some(glob) = file_glob
+        && !glob_pattern_is_safe(glob)
+    {
+        return "Error: file_glob must not contain '/', '\\\\', or '..'".to_string();
+    }
     let context_lines = args.get("context").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
 
     let resolved = match resolve_and_validate(search_path, allowed_paths) {
@@ -691,7 +740,7 @@ fn tool_search_files(args: &Value, allowed_paths: &[PathBuf]) -> String {
 
     if target == "files" {
         // File name search using glob pattern
-        let walk_result = walk_files(&resolved.to_string_lossy(), pattern);
+        let walk_result = walk_files(&resolved.to_string_lossy(), pattern, allowed_paths);
         match walk_result {
             Ok(files) => {
                 if files.is_empty() {
@@ -715,7 +764,11 @@ fn tool_search_files(args: &Value, allowed_paths: &[PathBuf]) -> String {
             Err(e) => return format!("Error: invalid regex pattern '{}': {}", pattern, e),
         };
 
-        let files = match walk_files(&resolved.to_string_lossy(), file_glob.unwrap_or("*")) {
+        let files = match walk_files(
+            &resolved.to_string_lossy(),
+            file_glob.unwrap_or("*"),
+            allowed_paths,
+        ) {
             Ok(f) => f,
             Err(e) => return format!("Error walking directory: {}", e),
         };
@@ -784,8 +837,9 @@ fn tool_search_files(args: &Value, allowed_paths: &[PathBuf]) -> String {
 }
 
 /// Walk directory for files matching a glob pattern, sorted by modification time.
-fn walk_files(dir: &str, pattern: &str) -> Result<Vec<String>, String> {
-    let glob = match glob::glob(&format!("{}/{}", dir, pattern)) {
+fn walk_files(dir: &str, pattern: &str, allowed_paths: &[PathBuf]) -> Result<Vec<String>, String> {
+    let escaped_dir = glob::Pattern::escape(dir);
+    let glob = match glob::glob(&format!("{}/{}", escaped_dir, pattern)) {
         Ok(g) => g,
         Err(e) => return Err(format!("Invalid glob pattern '{}': {}", pattern, e)),
     };
@@ -795,10 +849,16 @@ fn walk_files(dir: &str, pattern: &str) -> Result<Vec<String>, String> {
     for entry in glob {
         match entry {
             Ok(path) => {
-                if path.is_file() {
-                    let mtime = path.metadata().ok().and_then(|m| m.modified().ok());
+                // Glob can match in-tree symlinks; re-validate every match so
+                // callers can only read files inside allowed_paths.
+                let path_str = path.to_string_lossy();
+                let Ok(resolved) = resolve_and_validate(path_str.as_ref(), allowed_paths) else {
+                    continue;
+                };
+                if resolved.is_file() {
+                    let mtime = resolved.metadata().ok().and_then(|m| m.modified().ok());
                     let mtime = mtime.unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    files.push((path.to_string_lossy().to_string(), mtime));
+                    files.push((resolved.to_string_lossy().to_string(), mtime));
                 }
             }
             Err(e) => {
@@ -1364,5 +1424,179 @@ mod tests {
         )
         .await;
         assert!(list_result.contains("rust 1.85"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_file_rejects_symlink_parent_escape() {
+        use std::os::unix::fs::symlink;
+
+        let mut mem = MemoryStore::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed_dir = tmp.path().join("allowed");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        symlink(&outside_dir, allowed_dir.join("link")).unwrap();
+
+        let allowed_paths = vec![allowed_dir.canonicalize().unwrap()];
+        let target = allowed_dir.join("link").join("newdir").join("evil.txt");
+        let result = dispatch(
+            "write_file",
+            &json!({
+                "path": target.to_string_lossy().to_string(),
+                "content": "escaped"
+            }),
+            &mut mem,
+            &mut KnowledgeStore::default(),
+            &allowed_paths,
+            true,
+            &test_security(),
+        )
+        .await;
+
+        assert!(result.contains("Access denied"), "got: {}", result);
+        assert!(
+            !outside_dir.join("newdir").exists(),
+            "write_file must not create directories through an escaping symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_file_rejects_dangling_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let mut mem = MemoryStore::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed_dir = tmp.path().join("allowed");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        symlink(outside_dir.join("evil.txt"), allowed_dir.join("dangling")).unwrap();
+
+        let allowed_paths = vec![allowed_dir.canonicalize().unwrap()];
+        let target = allowed_dir.join("dangling");
+        let result = dispatch(
+            "write_file",
+            &json!({
+                "path": target.to_string_lossy().to_string(),
+                "content": "escaped"
+            }),
+            &mut mem,
+            &mut KnowledgeStore::default(),
+            &allowed_paths,
+            true,
+            &test_security(),
+        )
+        .await;
+
+        assert!(result.contains("Access denied"), "got: {}", result);
+        assert!(
+            !outside_dir.join("evil.txt").exists(),
+            "write_file must not follow a dangling symlink outside allowed paths"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_allows_nested_new_path_inside_allowed() {
+        let mut mem = MemoryStore::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed_dir = tmp.path().join("allowed");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        let allowed_paths = vec![allowed_dir.canonicalize().unwrap()];
+        let target = allowed_dir.join("nested").join("deep").join("ok.txt");
+
+        let result = dispatch(
+            "write_file",
+            &json!({
+                "path": target.to_string_lossy().to_string(),
+                "content": "inside"
+            }),
+            &mut mem,
+            &mut KnowledgeStore::default(),
+            &allowed_paths,
+            true,
+            &test_security(),
+        )
+        .await;
+
+        assert!(result.contains("Wrote"), "got: {}", result);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "inside");
+    }
+
+    #[tokio::test]
+    async fn search_files_rejects_file_glob_traversal() {
+        let mut mem = MemoryStore::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed_dir = tmp.path().join("allowed");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("secret.txt"), "TOPSECRET_FILE_GLOB").unwrap();
+        std::fs::write(allowed_dir.join("visible.txt"), "benign").unwrap();
+
+        let allowed_paths = vec![allowed_dir.canonicalize().unwrap()];
+        let result = dispatch(
+            "search_files",
+            &json!({
+                "pattern": "TOPSECRET_FILE_GLOB",
+                "path": allowed_dir.to_string_lossy().to_string(),
+                "target": "content",
+                "file_glob": "../outside/*.txt"
+            }),
+            &mut mem,
+            &mut KnowledgeStore::default(),
+            &allowed_paths,
+            true,
+            &test_security(),
+        )
+        .await;
+
+        assert!(
+            result.contains("file_glob must not contain"),
+            "got: {}",
+            result
+        );
+        assert!(!result.contains("TOPSECRET_FILE_GLOB"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn search_files_skips_symlink_outside_allowed() {
+        use std::os::unix::fs::symlink;
+
+        let mut mem = MemoryStore::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed_dir = tmp.path().join("allowed");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("secret.txt"), "TOPSECRET_SYMLINK").unwrap();
+        std::fs::write(allowed_dir.join("visible.txt"), "VISIBLE_TEXT").unwrap();
+        symlink(outside_dir.join("secret.txt"), allowed_dir.join("link.txt")).unwrap();
+
+        let allowed_paths = vec![allowed_dir.canonicalize().unwrap()];
+        let result = dispatch(
+            "search_files",
+            &json!({
+                "pattern": "VISIBLE_TEXT|TOPSECRET_SYMLINK",
+                "path": allowed_dir.to_string_lossy().to_string(),
+                "target": "content"
+            }),
+            &mut mem,
+            &mut KnowledgeStore::default(),
+            &allowed_paths,
+            true,
+            &test_security(),
+        )
+        .await;
+
+        assert!(result.contains("VISIBLE_TEXT"), "got: {}", result);
+        assert!(
+            !result.contains("TOPSECRET_SYMLINK"),
+            "search_files must not read through symlinks outside allowed paths; got: {}",
+            result
+        );
     }
 }

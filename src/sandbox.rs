@@ -5,7 +5,10 @@
 //! or pipe to other programs. The only robust boundary is the OS. On Linux we
 //! use Landlock (a kernel LSM, unprivileged, inherited by children) to confine
 //! the spawned shell to `allowed_paths` for read/write while still permitting
-//! read+execute on the system directories needed to run programs.
+//! read+execute on the system directories needed to run programs. It also
+//! denies connecting to pathname Unix-domain sockets (Landlock ABI V9
+//! `ResolveUnix`), so a sandboxed shell cannot reach the D-Bus session bus,
+//! systemd user manager, or other sockets.
 //!
 //! ## How it's applied
 //!
@@ -131,8 +134,8 @@ pub fn run_sandboxed_child() -> anyhow::Result<()> {
 mod imp {
     use super::PathBuf;
     use landlock::{
-        ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
-        RulesetCreatedAttr, RulesetStatus,
+        ABI, Access, AccessFs, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset,
+        RulesetAttr, RulesetCreatedAttr, RulesetStatus,
     };
     use std::path::Path;
 
@@ -159,27 +162,40 @@ mod imp {
         "/dev/pts",
     ];
 
-    /// Best guess at whether the running kernel can enforce Landlock. Used by the
-    /// parent to decide whether to sandbox, fall back, or refuse.
+    /// Whether the running kernel can enforce the sandbox: requires Landlock
+    /// ABI V9 (filesystem access plus `ResolveUnix`). Kernels without it fail
+    /// closed (the parent refuses to run unsandboxed).
     pub fn is_supported() -> bool {
         Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)
-            .handle_access(AccessFs::from_all(ABI::V1))
+            .handle_access(AccessFs::from_all(ABI::V9))
             .and_then(|r| r.create())
             .is_ok()
     }
 
-    /// Apply Landlock filesystem confinement to the current thread/process.
-    /// Read+write is granted under each path in `allowed_paths` (and scratch
-    /// dirs); read+execute under system directories. Everything else is denied.
+    /// Apply Landlock filesystem and Unix-socket confinement to the current
+    /// thread/process. Read+write is granted under each path in `allowed_paths`
+    /// (and scratch dirs); read+execute under system directories. `ResolveUnix`
+    /// is handled but never granted, so every pathname Unix-domain socket
+    /// connect is denied. Everything else is denied.
     pub fn apply(allowed_paths: &[PathBuf]) -> anyhow::Result<()> {
-        let abi = ABI::V5;
-        let access_rw = AccessFs::from_all(abi);
+        let abi = ABI::V9;
+        let access_all = AccessFs::from_all(abi);
         let access_rx = AccessFs::from_read(abi);
+        // Handle ResolveUnix in the ruleset but do NOT grant it in any path
+        // rule: Landlock denies a handled access that no rule allows, so every
+        // pathname Unix-domain socket connect is denied (D-Bus session/systemd
+        // user manager, docker.sock, ssh-agent, the enchanter daemon socket,
+        // and sockets under allowed_paths/scratch dirs).
+        let access_rw = access_all & !BitFlags::<AccessFs>::from(AccessFs::ResolveUnix);
+        // File-appropriate rights for device entries: no directory-only rights
+        // (Make*/Remove*/Refer), and never ResolveUnix.
+        let access_file =
+            AccessFs::from_file(abi) & !BitFlags::<AccessFs>::from(AccessFs::ResolveUnix);
 
         let mut ruleset = Ruleset::default()
-            .set_compatibility(CompatLevel::BestEffort)
-            .handle_access(access_rw)?
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(access_all)?
             .create()?;
 
         // Read+execute on system directories.
@@ -203,13 +219,13 @@ mod imp {
         // Read+write on curated device files.
         for dev in DEV_RW {
             if Path::new(dev).exists() {
-                ruleset = ruleset.add_rule(PathBeneath::new(PathFd::new(dev)?, access_rw))?;
+                ruleset = ruleset.add_rule(PathBeneath::new(PathFd::new(dev)?, access_file))?;
             }
         }
 
         let status = ruleset.restrict_self()?;
-        if status.ruleset == RulesetStatus::NotEnforced {
-            anyhow::bail!("Landlock ruleset was not enforced by the kernel");
+        if status.ruleset != RulesetStatus::FullyEnforced {
+            anyhow::bail!("Landlock ruleset was not fully enforced by the kernel");
         }
         Ok(())
     }
