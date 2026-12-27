@@ -184,11 +184,12 @@ agent:
     max_delay_ms: 8000   # cap on the delay (default 8000)
 ```
 
-Numeric `Retry-After` values are honored but capped by `max_delay_ms`;
-HTTP-date values fall back to exponential backoff. Client errors (4xx except
-429) are never retried. SSE parsing currently does not fully validate
-truncated/malformed streams, so verify a turn's output before retrying if a
-provider disconnects mid-stream.
+Numeric and HTTP-date `Retry-After` values are honored (capped at a 300s hard
+wait limit; longer requests fail rather than retrying early). Client errors
+(4xx except 429) are never retried. Malformed/error SSE frames and streams
+that end without completion now surface as errors, and incomplete tool calls
+are rejected rather than dispatched. Streaming requests have a 120s
+response-header timeout plus the 120s per-chunk cap.
 
 ## Timeouts and process cleanup
 
@@ -196,10 +197,9 @@ provider disconnects mid-stream.
 output stream (draining excess so the child cannot block on a full pipe), and
 on Unix runs in its own process group that is killed on timeout and after the
 shell exits so background descendants do not linger. API requests have a 15s
-connect timeout, non-streaming calls a 5-minute total deadline, and each
-streaming chunk a 120s cap; streaming response-header timeout is not yet
-implemented. TCP egress restrictions depend on Landlock ABI V4+ (see table
-above).
+connect timeout, a 120s streaming response-header timeout, non-streaming calls
+a 5-minute total deadline, and each streaming chunk a 120s cap. TCP egress
+restrictions depend on Landlock ABI V4+ (see table above).
 
 ## Token estimation
 

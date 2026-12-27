@@ -321,8 +321,10 @@ When you exit the REPL with `/exit`, `/quit`, `/bye`, or Ctrl+D, Enchanter gener
 
 Every conversation is appended to `~/.enchanter/sessions/` as a JSONL file.
 Each session gets a unique ID, and messages (user, assistant, tool calls, tool
-results) are recorded turn-by-turn. The file is append-only; a crash or
-interruption mid-write can leave a partial final line.
+results) are recorded turn-by-turn. A torn final line from a crash is ignored
+on load and repaired on resume; undo/retry also truncate the persisted session
+file. Interrupted tool-call batches are repaired on resume with synthetic
+interrupted-tool results.
 
 List recent sessions:
 
@@ -337,7 +339,8 @@ enchanter sessions <id>
 ```
 
 Inside the REPL, use `/sessions` to list session history. Sessions can be
-resumed with `--resume <id>` in the CLI or from the web UI.
+resumed with `--resume <id>` in the CLI or from the web UI. Session IDs are
+validated to prevent path traversal.
 
 ## Knowledge store
 

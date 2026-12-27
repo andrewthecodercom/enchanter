@@ -78,6 +78,119 @@ fn sessions_dir() -> PathBuf {
     crate::home::enchanter_home().join("sessions")
 }
 
+/// Reject session IDs that could escape the sessions directory or are not a
+/// simple filename component.
+fn validate_session_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 128
+        || id.contains("..")
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        anyhow::bail!("invalid session id");
+    }
+    Ok(())
+}
+
+/// Sanitize a session name prefix so the generated session ID is always a safe
+/// filename component within the 128-character limit.
+fn sanitize_session_prefix(name: &str) -> String {
+    let sanitized: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    // The generated ID is `{prefix}_{uuid}`; reserve room for `_` + 36-char UUID.
+    const MAX_PREFIX: usize = 128 - 1 - 36;
+    sanitized.chars().take(MAX_PREFIX).collect()
+}
+
+/// Parse JSONL session entries. A malformed *final* non-empty line is treated
+/// as a torn write and ignored; any earlier malformed line is an error. Error
+/// messages include only the line number (never raw line contents) so
+/// conversation data isn't leaked through error text.
+fn parse_entries(content: &str, path: &std::path::Path) -> Result<Vec<SessionEntry>> {
+    let lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(i, line)| (i + 1, line.trim()))
+        .filter(|(_, line)| !line.is_empty())
+        .collect();
+    let mut entries = Vec::with_capacity(lines.len());
+    for (pos, (line_no, line)) in lines.iter().enumerate() {
+        match serde_json::from_str::<SessionEntry>(line) {
+            Ok(entry) => entries.push(entry),
+            // Tolerate a torn/partial final line (crash mid-append). Ignore it.
+            Err(_) if pos + 1 == lines.len() => break,
+            Err(_) => {
+                return Err(anyhow::anyhow!(
+                    "corrupt session entry at line {} in {}",
+                    line_no,
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(entries)
+}
+
+/// Write `content` to `path` with a same-directory temp file + rename so a
+/// crash mid-write cannot truncate the existing file. On Unix the temp file is
+/// created 0600 and the target is tightened to 0600 after the rename.
+#[cfg(unix)]
+fn atomic_write_private(path: &std::path::Path, content: &[u8]) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("session");
+    let tmp_path = dir.join(format!(
+        ".tmp.{}.{}.{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+        file_name
+    ));
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(content)?;
+        file.flush()?;
+        file.sync_data()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| format!("writing session file {}", path.display()));
+    }
+    crate::home::set_private_file_perms(path);
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn atomic_write_private(path: &std::path::Path, content: &[u8]) -> Result<()> {
+    std::fs::write(path, content)
+        .with_context(|| format!("writing session file {}", path.display()))
+}
+
 impl Session {
     /// Start a new session in the default sessions directory.
     pub fn new(model: &str) -> Result<Self> {
@@ -98,11 +211,17 @@ impl Session {
 
     /// Reopen a session from a specific directory by ID.
     pub fn resume_from_dir(id: &str, dir: &std::path::Path) -> Result<(Self, Vec<SessionEntry>)> {
+        validate_session_id(id)?;
         let path = dir.join(format!("{}.jsonl", id));
         if !path.exists() {
             anyhow::bail!("session '{}' not found at {}", id, path.display());
         }
         let entries = Self::load_from_dir(id, dir)?;
+
+        // Repair any torn trailing line (and ensure a trailing newline) before
+        // opening in append mode so new entries never concatenate onto a
+        // partial line.
+        Self::repair_file_for_append(&path)?;
 
         // Re-open the file in append mode for continued logging.
         let file = OpenOptions::new()
@@ -145,13 +264,104 @@ impl Session {
         Ok((session, entries))
     }
 
+    /// Truncate a torn final line and ensure the file ends with a newline before
+    /// reopening for append. Corrupt earlier lines are rejected with a
+    /// line-number-only error.
+    fn repair_file_for_append(path: &std::path::Path) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("reading session file {}", path.display()))?;
+        if content.is_empty() {
+            return Ok(());
+        }
+
+        // Split into chunks while tracking each chunk's byte offset.
+        let mut chunks: Vec<(usize, &str)> = Vec::new();
+        let mut offset = 0usize;
+        for chunk in content.split_inclusive('\n') {
+            chunks.push((offset, chunk));
+            offset += chunk.len();
+        }
+
+        // Only the final non-empty line may be torn.
+        let last_nonempty = chunks
+            .iter()
+            .rposition(|(_, chunk)| !chunk.trim().is_empty());
+        let mut truncate_to: Option<usize> = None;
+        let mut append_newline = false;
+
+        if let Some(last_idx) = last_nonempty {
+            for (idx, (_, chunk)) in chunks.iter().enumerate().take(last_idx) {
+                let trimmed = chunk.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if serde_json::from_str::<SessionEntry>(trimmed).is_err() {
+                    anyhow::bail!(
+                        "corrupt session entry at line {} in {}",
+                        idx + 1,
+                        path.display()
+                    );
+                }
+            }
+            let (start, last_chunk) = chunks[last_idx];
+            let trimmed = last_chunk.trim();
+            if serde_json::from_str::<SessionEntry>(trimmed).is_ok() {
+                // Complete line, but may be missing its terminating newline.
+                if !last_chunk.ends_with('\n') {
+                    append_newline = true;
+                }
+            } else {
+                // Torn/partial final line: cut it off.
+                truncate_to = Some(start);
+            }
+        } else if !content.ends_with('\n') {
+            // Whitespace-only content without a trailing newline.
+            append_newline = true;
+        }
+
+        if truncate_to.is_none() && !append_newline {
+            return Ok(());
+        }
+
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .with_context(|| format!("repairing session file {}", path.display()))?;
+        if let Some(len) = truncate_to {
+            file.set_len(len as u64)
+                .with_context(|| format!("truncating session file {}", path.display()))?;
+            file.sync_data()
+                .with_context(|| format!("syncing session file {}", path.display()))?;
+        }
+        if append_newline {
+            file.seek(SeekFrom::End(0))
+                .with_context(|| format!("rewriting session file {}", path.display()))?;
+            file.write_all(b"\n")
+                .with_context(|| format!("writing session file {}", path.display()))?;
+            file.flush()
+                .with_context(|| format!("flushing session file {}", path.display()))?;
+            file.sync_data()
+                .with_context(|| format!("syncing session file {}", path.display()))?;
+        }
+        drop(file);
+        crate::home::set_private_file_perms(path);
+        Ok(())
+    }
+
     /// Start a new session, creating the JSONL file in the given directory.
     /// If `name` is provided, the session ID is `{name}_{uuid}`; otherwise it's a bare UUID.
     pub fn new_in_dir(model: &str, dir: &std::path::Path, name: Option<&str>) -> Result<Self> {
         crate::home::ensure_private_dir(dir).context("creating sessions directory")?;
 
         let id = match name {
-            Some(n) => format!("{}_{}", n, uuid::Uuid::new_v4()),
+            Some(n) => {
+                let prefix = sanitize_session_prefix(n);
+                let id = format!("{}_{}", prefix, uuid::Uuid::new_v4());
+                validate_session_id(&id)?;
+                id
+            }
             None => uuid::Uuid::new_v4().to_string(),
         };
         let path = dir.join(format!("{}.jsonl", id));
@@ -262,6 +472,81 @@ impl Session {
         Ok(())
     }
 
+    /// Truncate persisted history at the last user entry. `include_last_user =
+    /// true` removes that user entry too (undo); `false` keeps it (retry).
+    /// Meta/Title entries are preserved from anywhere in the file so metadata
+    /// and the latest title survive. The file is rewritten atomically and
+    /// reopened for append; `message_count` and title are updated.
+    pub fn truncate_from_last_user(&mut self, include_last_user: bool) -> Result<bool> {
+        let content = std::fs::read_to_string(&self.path)
+            .with_context(|| format!("reading session file {}", self.path.display()))?;
+        let entries = parse_entries(&content, &self.path)?;
+        let Some(last_user_idx) = entries
+            .iter()
+            .rposition(|e| matches!(e, SessionEntry::User { .. }))
+        else {
+            return Ok(false);
+        };
+        let cut = if include_last_user {
+            last_user_idx
+        } else {
+            last_user_idx + 1
+        };
+        let kept: Vec<SessionEntry> = entries
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                if i < cut
+                    || matches!(
+                        entry,
+                        SessionEntry::Meta { .. } | SessionEntry::Title { .. }
+                    )
+                {
+                    Some(entry)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut out = String::new();
+        for entry in &kept {
+            let line = serde_json::to_string(entry).context("serializing session entry")?;
+            out.push_str(&line);
+            out.push('\n');
+        }
+
+        atomic_write_private(&self.path, out.as_bytes())?;
+
+        // Reopen the replaced file in append mode; the old handle refers to the
+        // unlinked inode from before the rename.
+        let file = OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .with_context(|| format!("reopening session file {}", self.path.display()))?;
+        crate::home::set_private_file_perms(&self.path);
+
+        self.file = file;
+        self.message_count = kept
+            .iter()
+            .filter(|e| !matches!(e, SessionEntry::Meta { .. } | SessionEntry::Title { .. }))
+            .count();
+        self.title = kept
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                SessionEntry::Title { title } => Some(title.clone()),
+                _ => None,
+            })
+            .or_else(|| {
+                kept.iter().find_map(|e| match e {
+                    SessionEntry::User { content } => Some(derive_title(content)),
+                    _ => None,
+                })
+            });
+        Ok(true)
+    }
+
     /// Load a session from the default sessions directory by ID.
     pub fn load(id: &str) -> Result<Vec<SessionEntry>> {
         Self::load_from_dir(id, &sessions_dir())
@@ -269,22 +554,11 @@ impl Session {
 
     /// Load a session from a specific directory by ID.
     pub fn load_from_dir(id: &str, dir: &std::path::Path) -> Result<Vec<SessionEntry>> {
+        validate_session_id(id)?;
         let path = dir.join(format!("{}.jsonl", id));
         let content = std::fs::read_to_string(&path)
             .with_context(|| format!("reading session file {}", path.display()))?;
-
-        let mut entries = Vec::new();
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let entry: SessionEntry = serde_json::from_str(line)
-                .with_context(|| format!("parsing session entry: {}", line))?;
-            entries.push(entry);
-        }
-
-        Ok(entries)
+        parse_entries(&content, &path)
     }
 
     /// Convert recorded entries back into conversation messages for replay.
@@ -366,7 +640,57 @@ impl Session {
             }
         }
 
-        messages
+        Self::repair_tool_call_results(messages)
+    }
+
+    /// Ensure every assistant message with `tool_calls` is immediately followed
+    /// by one `tool` message per tool call id. Missing results from an
+    /// interrupted turn/crash get a synthetic "Error: tool call interrupted"
+    /// result so resumed histories stay valid for OpenAI-compatible APIs.
+    /// Existing matching results are preserved and not duplicated.
+    fn repair_tool_call_results(messages: Vec<Message>) -> Vec<Message> {
+        let mut out = Vec::with_capacity(messages.len());
+        let mut i = 0;
+        while i < messages.len() {
+            let msg = &messages[i];
+            out.push(msg.clone());
+            i += 1;
+            let tool_calls = match (&msg.role[..], &msg.tool_calls) {
+                ("assistant", Some(tcs)) if !tcs.is_empty() => tcs,
+                _ => continue,
+            };
+
+            // Collect any immediately following tool results (even for other
+            // ids, e.g. a partially completed batch).
+            let mut existing: Vec<Message> = Vec::new();
+            while i < messages.len() && messages[i].role == "tool" {
+                existing.push(messages[i].clone());
+                i += 1;
+            }
+
+            let mut used = vec![false; existing.len()];
+            for tc in tool_calls {
+                let found = existing.iter().enumerate().position(|(j, m)| {
+                    !used[j] && m.tool_call_id.as_deref() == Some(tc.id.as_str())
+                });
+                if let Some(j) = found {
+                    used[j] = true;
+                    out.push(existing[j].clone());
+                } else {
+                    out.push(Message::tool_result(
+                        tc.id.clone(),
+                        "Error: tool call interrupted",
+                    ));
+                }
+            }
+            // Preserve any unmatched tool results so no history is dropped.
+            for (j, m) in existing.into_iter().enumerate() {
+                if !used[j] {
+                    out.push(m);
+                }
+            }
+        }
+        out
     }
 
     /// List all sessions in the default sessions directory.
@@ -727,5 +1051,317 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(file_mode, 0o600, "session file should be owner-only");
+    }
+
+    #[test]
+    fn validate_session_id_rejects_path_traversal_and_invalid_ids() {
+        let dir = TempDir::new().unwrap();
+        let sdir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sdir).unwrap();
+        let outside = dir.path().join("outside.jsonl");
+        std::fs::write(
+            &outside,
+            "{\"type\":\"meta\",\"model\":\"m\",\"started_at\":\"t\"}\n\
+             {\"type\":\"user\",\"content\":\"outside secret\"}\n",
+        )
+        .unwrap();
+
+        let long = "a".repeat(129);
+        let bad_ids: Vec<&str> = vec![
+            "",
+            "..",
+            ".",
+            "../outside",
+            "..\\outside",
+            "a/b",
+            "a\\b",
+            "foo.bar",
+            "abc\0def",
+            long.as_str(),
+        ];
+        for bad in bad_ids {
+            let err = Session::load_from_dir(bad, &sdir).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid session id"),
+                "load id={:?} err={}",
+                bad,
+                err
+            );
+            let err = Session::resume_from_dir(bad, &sdir)
+                .err()
+                .expect("invalid session id must fail");
+            assert!(
+                err.to_string().contains("invalid session id"),
+                "resume id={:?} err={}",
+                bad,
+                err
+            );
+        }
+        // The file outside the sessions directory was never touched.
+        assert!(
+            std::fs::read_to_string(&outside)
+                .unwrap()
+                .contains("outside secret")
+        );
+
+        // Named prefixes are sanitized into a valid ID.
+        let named = Session::new_in_dir("m", &sdir, Some("../evil name")).unwrap();
+        assert!(
+            named
+                .id()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "id={}",
+            named.id()
+        );
+        assert!(Session::load_from_dir(named.id(), &sdir).is_ok());
+    }
+
+    #[test]
+    fn load_ignores_torn_final_line() {
+        use std::io::Write;
+        let (_dir, sdir) = setup_test_sessions_dir();
+        let mut session = Session::new_in_dir("m", &sdir, None).unwrap();
+        session.append(&Message::user("hello")).unwrap();
+        session.append(&Message::assistant("hi")).unwrap();
+        let id = session.id().to_string();
+        let path = session.path().clone();
+        drop(session);
+
+        // Simulate a crash mid-append (partial JSON, no trailing newline).
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(br#"{"type":"user","content":"tor"#).unwrap();
+        }
+
+        let entries = Session::load_from_dir(&id, &sdir).unwrap();
+        assert_eq!(entries.len(), 3); // meta + user + assistant
+        let messages = Session::entries_to_messages(&entries);
+        assert_eq!(messages.len(), 2);
+        assert!(!messages.iter().any(|m| m.content.as_deref() == Some("tor")));
+    }
+
+    #[test]
+    fn load_errors_on_corrupt_middle_line_without_leaking_content() {
+        let (_dir, sdir) = setup_test_sessions_dir();
+        std::fs::create_dir_all(&sdir).unwrap();
+        let path = sdir.join("corrupt.jsonl");
+        let content = concat!(
+            "{\"type\":\"meta\",\"model\":\"m\",\"started_at\":\"t\"}\n",
+            "{\"type\":\"user\",\"content\":\"SUPER_SECRET_LEAK\" broken\n",
+            "{\"type\":\"assistant\",\"content\":\"ok\"}\n",
+        );
+        std::fs::write(&path, content).unwrap();
+
+        let err = Session::load_from_dir("corrupt", &sdir).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("line 2"), "err: {}", msg);
+        assert!(!msg.contains("SUPER_SECRET_LEAK"), "leaked: {}", msg);
+    }
+
+    #[test]
+    fn resume_repairs_torn_final_line_and_appends_cleanly() {
+        use std::io::Write;
+        let (_dir, sdir) = setup_test_sessions_dir();
+        let mut session = Session::new_in_dir("m", &sdir, None).unwrap();
+        session.append(&Message::user("hello")).unwrap();
+        let id = session.id().to_string();
+        let path = session.path().clone();
+        drop(session);
+
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(br#"{"type":"assistant","content":"partial"#)
+                .unwrap();
+        }
+
+        let (mut resumed, entries) = Session::resume_from_dir(&id, &sdir).unwrap();
+        assert_eq!(entries.len(), 2);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("partial"));
+        assert!(raw.ends_with('\n'));
+
+        resumed.append(&Message::assistant("done")).unwrap();
+        let reloaded = Session::load_from_dir(&id, &sdir).unwrap();
+        assert_eq!(reloaded.len(), 3);
+        assert!(
+            matches!(reloaded.last(), Some(SessionEntry::Assistant { content }) if content == "done")
+        );
+        assert!(reloaded.iter().all(|e| serde_json::to_string(e).is_ok()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn resume_adds_missing_trailing_newline() {
+        let (_dir, sdir) = setup_test_sessions_dir();
+        std::fs::create_dir_all(&sdir).unwrap();
+        let path = sdir.join("nonewline.jsonl");
+        let content = "{\"type\":\"meta\",\"model\":\"m\",\"started_at\":\"t\"}\n\
+                       {\"type\":\"user\",\"content\":\"hello\"}";
+        std::fs::write(&path, content).unwrap();
+
+        let (mut resumed, entries) = Session::resume_from_dir("nonewline", &sdir).unwrap();
+        assert_eq!(entries.len(), 2);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.ends_with('\n'));
+        assert_eq!(raw.matches("hello").count(), 1);
+
+        resumed.append(&Message::assistant("ok")).unwrap();
+        let reloaded = Session::load_from_dir("nonewline", &sdir).unwrap();
+        assert_eq!(reloaded.len(), 3);
+    }
+
+    #[test]
+    fn truncate_from_last_user_retry_keeps_last_user() {
+        let (_dir, sdir) = setup_test_sessions_dir();
+        let mut session = Session::new_in_dir("m", &sdir, None).unwrap();
+        session.append(&Message::user("u1")).unwrap();
+        session.append(&Message::assistant("a1")).unwrap();
+        session.append(&Message::user("u2")).unwrap();
+        session.append(&Message::assistant("a2")).unwrap();
+        session.set_title("keep me").unwrap();
+        let id = session.id().to_string();
+        let path = session.path().clone();
+
+        assert!(session.truncate_from_last_user(false).unwrap());
+        let entries = Session::load_from_dir(&id, &sdir).unwrap();
+        // meta + u1 + a1 + u2 + title (a2 removed, title preserved)
+        assert_eq!(entries.len(), 5);
+        assert!(
+            matches!(entries.last(), Some(SessionEntry::Title { title }) if title == "keep me")
+        );
+        assert_eq!(session.message_count(), 3);
+        assert_eq!(session.title(), Some("keep me"));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.ends_with('\n'));
+
+        // The reopened append handle writes valid lines after the rewrite.
+        session.append(&Message::assistant("a2-retry")).unwrap();
+        let entries = Session::load_from_dir(&id, &sdir).unwrap();
+        assert_eq!(entries.len(), 6);
+        assert!(
+            matches!(entries.last(), Some(SessionEntry::Assistant { content }) if content == "a2-retry")
+        );
+    }
+
+    #[test]
+    fn truncate_from_last_user_undo_removes_last_user() {
+        let (_dir, sdir) = setup_test_sessions_dir();
+        let mut session = Session::new_in_dir("m", &sdir, None).unwrap();
+        session.append(&Message::user("u1")).unwrap();
+        session.append(&Message::assistant("a1")).unwrap();
+        session.append(&Message::user("u2")).unwrap();
+        session.append(&Message::assistant("a2")).unwrap();
+        session.set_title("t").unwrap();
+        let id = session.id().to_string();
+
+        assert!(session.truncate_from_last_user(true).unwrap());
+        let entries = Session::load_from_dir(&id, &sdir).unwrap();
+        // meta + u1 + a1 + title
+        assert_eq!(entries.len(), 4);
+        assert!(matches!(entries.last(), Some(SessionEntry::Title { title }) if title == "t"));
+        assert_eq!(session.message_count(), 2);
+        assert_eq!(session.title(), Some("t"));
+
+        // No user entries left after a second undo removes u1? Meta/title only.
+        assert!(session.truncate_from_last_user(true).unwrap());
+        let entries = Session::load_from_dir(&id, &sdir).unwrap();
+        // meta + title only (last user was u1 at index 1; cut removes u1/a1)
+        assert_eq!(entries.len(), 2);
+        assert_eq!(session.message_count(), 0);
+
+        // With no user entries at all, truncation is a no-op.
+        let mut empty = Session::new_in_dir("m", &sdir, None).unwrap();
+        assert!(!empty.truncate_from_last_user(true).unwrap());
+        assert!(!empty.truncate_from_last_user(false).unwrap());
+    }
+
+    #[test]
+    fn entries_to_messages_repairs_interrupted_tool_calls() {
+        let entries = vec![
+            SessionEntry::User {
+                content: "go".into(),
+            },
+            SessionEntry::ToolCall {
+                id: "a".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            SessionEntry::ToolCall {
+                id: "b".into(),
+                name: "list_directory".into(),
+                arguments: "{}".into(),
+            },
+            SessionEntry::ToolResult {
+                id: "a".into(),
+                content: "ok a".into(),
+            },
+            SessionEntry::User {
+                content: "next".into(),
+            },
+        ];
+        let messages = Session::entries_to_messages(&entries);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].tool_calls.as_ref().unwrap().len(), 2);
+        assert_eq!(messages[2].role, "tool");
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(messages[2].content.as_deref(), Some("ok a"));
+        assert_eq!(messages[3].role, "tool");
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("b"));
+        assert_eq!(
+            messages[3].content.as_deref(),
+            Some("Error: tool call interrupted")
+        );
+        assert_eq!(messages[4].role, "user");
+        assert_eq!(messages[4].content.as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn entries_to_messages_does_not_duplicate_existing_tool_results() {
+        let entries = vec![
+            SessionEntry::ToolCall {
+                id: "a".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            SessionEntry::ToolCall {
+                id: "b".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            SessionEntry::ToolResult {
+                id: "a".into(),
+                content: "result a".into(),
+            },
+            SessionEntry::ToolResult {
+                id: "b".into(),
+                content: "result b".into(),
+            },
+            SessionEntry::Assistant {
+                content: "done".into(),
+            },
+        ];
+        let messages = Session::entries_to_messages(&entries);
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0].role, "assistant");
+        assert_eq!(messages[1].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(messages[1].content.as_deref(), Some("result a"));
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("b"));
+        assert_eq!(messages[2].content.as_deref(), Some("result b"));
+        assert_eq!(messages[3].role, "assistant");
+        assert_eq!(messages[3].content.as_deref(), Some("done"));
+        assert!(
+            !messages
+                .iter()
+                .any(|m| m.content.as_deref() == Some("Error: tool call interrupted"))
+        );
     }
 }

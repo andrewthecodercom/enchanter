@@ -730,7 +730,7 @@ async fn handle_connection(
                                 context_budget: budget,
                             },
                             None => Event::Usage {
-                                prompt_tokens: est.saturating_sub(100),
+                                prompt_tokens: est,
                                 completion_tokens: 0,
                                 total_tokens: 0,
                                 estimated_context_tokens: est,

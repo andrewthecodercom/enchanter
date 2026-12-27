@@ -865,7 +865,7 @@ async fn api_undo(
     let (undone, status) = {
         let mut sess = state.session.lock().await;
         let agent = sess.idle_agent_mut()?;
-        let undone = agent.undo();
+        let undone = agent.undo().map_err(WebError::from)?;
         let status = status_json(agent);
         (undone, status)
     };

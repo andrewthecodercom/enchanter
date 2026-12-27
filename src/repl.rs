@@ -462,13 +462,11 @@ fn handle_slash_command(cmd: &str, agent: &mut AgentSession) {
                 );
             }
         }
-        "/undo" => {
-            if agent.undo() {
-                println!("── undid last exchange ──");
-            } else {
-                eprintln!("✗ nothing to undo");
-            }
-        }
+        "/undo" => match agent.undo() {
+            Ok(true) => println!("── undid last exchange ──"),
+            Ok(false) => eprintln!("✗ nothing to undo"),
+            Err(e) => eprintln!("✗ {}", e),
+        },
         "/cost" => {
             let model = &agent.resolved.model;
             let u = agent.token_usage();

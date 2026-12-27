@@ -65,6 +65,24 @@ Security hardening, web lifecycle fixes, and memory data-loss fixes from the
   ownership, PID written after bind, verified PID fallback before SIGTERM, and
   foreground intent passed via hidden argv flag instead of post-fork env
   mutation. SIGHUP is documented/implemented as graceful restart/shutdown.
+- SSE streaming parses raw bytes line-by-line (UTF-8 safe across chunk
+  boundaries), supports `data:` with/without space, reports provider error
+  frames/malformed JSON, rejects incomplete streams or tool calls, honors
+  `Retry-After` delta-seconds and HTTP-date (300s hard cap and fail instead of
+  early retry), and enforces a 120s streaming response-header timeout.
+- Token accounting treats empty/zero usage as absent and estimates usage for
+  both streaming and non-streaming; context lookup handles provider-prefixed
+  model IDs and no longer saturates at 255%.
+- Session IDs are validated against path traversal; torn final JSONL lines
+  are ignored on load and repaired on resume; undo/retry persist truncation;
+  interrupted tool-call batches are repaired on resume.
+- Synthetic harness messages (soft-limit nudges/compaction summaries) are
+  skipped by undo/retry/compaction boundaries; `clear()` resets tool cache and
+  token usage and preserves named session prefixes; model switches clear stale
+  provider-queried context windows; summary/compaction prompts retain the most
+  recent turns when truncating.
+- Memory and knowledge stores write atomically (same-dir temp + fsync +
+  rename, 0600) to avoid truncated files on crash.
 - Memory summarization preserves entries on empty summarizer responses, keeps
   oversized entries unsummarized, and never silently drops entries below the
   summarization threshold; memory remove/replace reject empty inputs and work

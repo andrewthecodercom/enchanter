@@ -484,19 +484,21 @@ pub async fn run(args: Args) -> Result<()> {
         let used = agent
             .last_usage()
             .map(|u| u.prompt_tokens + u.completion_tokens);
+        let used_value = used.unwrap_or_else(|| agent.estimated_context_tokens());
         let used_str = match used {
             Some(n) => crate::status_bar::fmt_tokens(n).to_string(),
-            None => format!(
-                "~{}",
-                crate::status_bar::fmt_tokens(agent.estimated_context_tokens())
-            ),
+            None => format!("~{}", crate::status_bar::fmt_tokens(used_value)),
         };
         let line = match budget {
             Some(b) => format!(
                 "── tokens: {} / {} ({}%) ──",
                 used_str,
                 crate::status_bar::fmt_tokens(b),
-                ((used.unwrap_or(0) as f64 / b as f64) * 100.0).round() as u64
+                if b == 0 {
+                    0
+                } else {
+                    ((used_value as f64 / b as f64) * 100.0).round() as u64
+                }
             ),
             None => format!(
                 "── tokens: {} (budget unknown for {}) ──",

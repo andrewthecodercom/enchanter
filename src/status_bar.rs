@@ -17,13 +17,18 @@ pub fn render_bar(
     session_id: &str,
     width: u16,
 ) -> String {
-    // Token portion — e.g. "45k/128k (35%)" or "45k"
+    // Token portion — e.g. "45k/128k (35%)" or "45k". Percentage is computed
+    // wider than u8 so context overflow reports e.g. 256% instead of saturating.
     let token_str = match budget {
         Some(b) => {
-            let pct = ((tokens as f64 / b as f64) * 100.0).round() as u8;
-            format!("{}k/{} ({}%)", tokens / 1000, fmt_tokens(b), pct)
+            let pct = if b == 0 {
+                0u64
+            } else {
+                ((tokens as f64 / b as f64) * 100.0).round() as u64
+            };
+            format!("{}/{} ({}%)", fmt_tokens(tokens), fmt_tokens(b), pct)
         }
-        None => format!("{}k", tokens / 1000),
+        None => fmt_tokens(tokens),
     };
 
     // Char-safe truncation — session IDs can be non-ASCII (e.g. resumed
@@ -148,6 +153,7 @@ const MODEL_CONTEXT_SIZES: &[(&str, u64)] = &[
     ("llama-3.1-70b", 128_000),
     // DeepSeek
     ("deepseek-r1", 128_000),
+    ("deepseek-v4", 128_000),
     ("deepseek-v3", 128_000),
     // Perplexity
     ("sonar", 128_000),
@@ -159,15 +165,24 @@ const MODEL_CONTEXT_SIZES: &[(&str, u64)] = &[
 ];
 
 /// Look up the context window size for a model name.
-/// Tries prefix matching for partial names (e.g., "gpt-4.1" matches "gpt-4.1-mini").
+/// Prefix-matched, case-insensitive — the longest matching prefix wins so
+/// "gpt-4.1-mini" resolves to its own entry, not "gpt-4.1". For
+/// provider-prefixed names (OpenRouter style, e.g.
+/// "deepseek/deepseek-v4-flash"), each "/"-separated segment is tried.
 pub fn model_context_size(model: &str) -> Option<u64> {
     let lower = model.to_lowercase();
-    for (prefix, size) in MODEL_CONTEXT_SIZES {
-        if lower.starts_with(prefix) {
-            return Some(*size);
+    let mut best: Option<(usize, u64)> = None;
+    for candidate in lower.split('/') {
+        for (prefix, size) in MODEL_CONTEXT_SIZES {
+            if candidate.starts_with(prefix) {
+                let len = prefix.len();
+                if best.is_none_or(|(blen, _)| len > blen) {
+                    best = Some((len, *size));
+                }
+            }
         }
     }
-    None
+    best.map(|(_, size)| size)
 }
 
 /// Approximate list prices for a model, in USD per 1M tokens (input, output).
@@ -260,6 +275,15 @@ mod tests {
         assert_eq!(model_context_size("gpt-4o"), Some(128_000));
         assert_eq!(model_context_size("gpt-4.1-mini"), Some(1_047_576));
         assert_eq!(model_context_size("unknown-model"), None);
+        // Provider-prefixed model names (OpenRouter style) still resolve.
+        assert_eq!(
+            model_context_size("deepseek/deepseek-v4-flash"),
+            Some(128_000)
+        );
+        assert_eq!(
+            model_context_size("openrouter/deepseek/deepseek-v4-flash-0731"),
+            Some(128_000)
+        );
     }
 
     #[test]
@@ -315,5 +339,17 @@ mod tests {
         // Should still render something on a 40-col terminal
         let bar = render_bar("gpt-4o", 45000, Some(128000), "abc12345", 40);
         assert!(bar.contains("Context"));
+    }
+
+    #[test]
+    fn render_bar_percentage_not_saturated_and_formats_millions() {
+        // 2.56M / 1M over budget must show 256%, not saturate at 255%.
+        let bar = render_bar("gpt-4o", 2_560_000, Some(1_000_000), "abc12345", 80);
+        assert!(bar.contains("2.6M"), "bar was: {bar}");
+        assert!(bar.contains("(256%)"), "bar was: {bar}");
+        // Under budget, millions token side uses fmt_tokens.
+        let bar = render_bar("gpt-4o", 1_200_000, Some(2_000_000), "abc12345", 80);
+        assert!(bar.contains("1.2M"), "bar was: {bar}");
+        assert!(bar.contains("(60%)"), "bar was: {bar}");
     }
 }

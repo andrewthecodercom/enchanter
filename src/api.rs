@@ -179,31 +179,42 @@ pub struct RawUsage {
 }
 
 impl RawUsage {
-    fn to_usage(&self) -> TokenUsage {
+    /// Convert the wire usage object into a `TokenUsage`. An all-zero/empty
+    /// usage object (some providers emit `"usage": {}` on streamed responses)
+    /// is treated as absent (`None`) so callers fall back to estimates.
+    fn to_usage(&self) -> Option<TokenUsage> {
         let p = self.prompt_tokens.unwrap_or(0);
         let c = self.completion_tokens.unwrap_or(0);
-        TokenUsage {
-            prompt_tokens: p,
-            completion_tokens: c,
-            total_tokens: self.total_tokens.unwrap_or(p + c),
+        let derived = p + c;
+        let reported = self.total_tokens.unwrap_or(0);
+        let total = reported.max(derived);
+        if p == 0 && c == 0 && total == 0 {
+            None
+        } else {
+            Some(TokenUsage {
+                prompt_tokens: p,
+                completion_tokens: c,
+                total_tokens: total,
+            })
         }
     }
 }
 
 #[derive(Debug, Deserialize)]
 struct StreamDelta {
+    #[serde(default)]
     choices: Vec<StreamChoice>,
     usage: Option<RawUsage>,
 }
 
 #[derive(Debug, Deserialize)]
 struct StreamChoice {
+    #[serde(default)]
     delta: DeltaContent,
-    #[allow(dead_code)]
     finish_reason: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct DeltaContent {
     content: Option<String>,
     tool_calls: Option<Vec<DeltaToolCall>>,
@@ -266,40 +277,398 @@ fn jitter_rand() -> f64 {
     })
 }
 
+/// Hard cap on a server-provided `Retry-After` wait. If the server asks for a
+/// longer delay we return an error instead of retrying earlier than requested.
+const MAX_RETRY_AFTER_MS: u64 = 300_000;
+
+/// Maximum time to wait for response headers after sending a streaming request.
+const STREAM_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum time to wait between streamed chunks before treating the stream
+/// as stalled.
+const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Backoff delay (including ±20% jitter) for a retry attempt.
 ///
 /// Exponential: `base_delay_ms * 2^attempt`, capped at `max_delay_ms`.
-/// A `Retry-After` header value (seconds) overrides the exponential delay
-/// when present (still capped at `max_delay_ms`). Returns a duration within
-/// `[expected * 0.8, expected * 1.2]` of the un-jittered delay.
-fn compute_backoff_delay(
-    attempt: u32,
-    base_delay_ms: u64,
-    max_delay_ms: u64,
-    retry_after: Option<u64>,
-) -> Duration {
-    let base_ms = match retry_after {
-        Some(secs) => secs.saturating_mul(1000).min(max_delay_ms),
-        None => base_delay_ms
-            .saturating_mul(2u64.saturating_pow(attempt))
-            .min(max_delay_ms),
-    };
+/// Returns a duration within `[expected * 0.8, expected * 1.2]` of the
+/// un-jittered delay.
+fn compute_backoff_delay(attempt: u32, base_delay_ms: u64, max_delay_ms: u64) -> Duration {
+    let base_ms = base_delay_ms
+        .saturating_mul(2u64.saturating_pow(attempt))
+        .min(max_delay_ms);
     let scaled = base_ms as f64 * (0.8 + 0.4 * jitter_rand());
     Duration::from_millis(scaled.round() as u64)
 }
 
-/// Read the `Retry-After` header (seconds) from a response, if present.
-fn retry_after_secs(response: &reqwest::Response) -> Option<u64> {
-    response
+/// Compute the delay before the next retry. A server-provided `Retry-After`
+/// delay is honoured exactly (never shortened to `max_delay_ms`, never
+/// jittered earlier); if it exceeds `MAX_RETRY_AFTER_MS` we refuse to retry.
+/// Without `Retry-After`, exponential backoff with jitter applies.
+fn compute_retry_delay(
+    attempt: u32,
+    base_delay_ms: u64,
+    max_delay_ms: u64,
+    retry_after: Option<Duration>,
+) -> Result<Duration> {
+    match retry_after {
+        Some(delay) => {
+            let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+            if ms > MAX_RETRY_AFTER_MS {
+                anyhow::bail!(
+                    "server requested Retry-After of {}s, exceeding maximum wait of {}s",
+                    delay.as_secs(),
+                    MAX_RETRY_AFTER_MS / 1000
+                );
+            }
+            Ok(delay)
+        }
+        None => Ok(compute_backoff_delay(attempt, base_delay_ms, max_delay_ms)),
+    }
+}
+
+/// Parse a `Retry-After` header value: either delta-seconds or an HTTP-date
+/// (IMF-fixdate / RFC 2822). Returns the wait duration relative to `now`; a
+/// date in the past yields zero.
+fn parse_retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let target = chrono::DateTime::parse_from_rfc2822(value)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(value, "%a, %d %b %Y %H:%M:%S")
+                .map(|ndt| ndt.and_utc())
+        })
+        .ok()?;
+    let delta = target.signed_duration_since(now);
+    Some(delta.to_std().unwrap_or(Duration::ZERO))
+}
+
+/// Read the `Retry-After` header from a response, if present, as a delay
+/// relative to now.
+fn retry_after_delay(response: &reqwest::Response) -> Option<Duration> {
+    let raw = response
         .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?;
+    parse_retry_after(raw, chrono::Utc::now())
 }
 
 /// Pause for the computed backoff (the delay already includes jitter).
 async fn sleep_backoff(delay: Duration) {
     tokio::time::sleep(delay).await;
+}
+
+// ── SSE stream parsing / accumulation ──────────────────────────
+
+const MAX_SSE_ERROR_PREVIEW_CHARS: usize = 200;
+
+/// Truncate a string to a short single-line preview for error messages.
+fn truncated_preview(s: &str) -> String {
+    let mut out: String = s.chars().take(MAX_SSE_ERROR_PREVIEW_CHARS).collect();
+    if s.chars().count() > MAX_SSE_ERROR_PREVIEW_CHARS {
+        out.push('…');
+    }
+    out
+}
+
+/// Extract a human-readable message from an `error` field value.
+/// Handles `"error": "msg"` and `"error": {"message": "msg"}` (falling back
+/// to the serialized value for other shapes). Null means no error.
+fn provider_error_message(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Object(map) => Some(
+            map.get("message")
+                .and_then(|m| m.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| value.to_string()),
+        ),
+        other => Some(other.to_string()),
+    }
+}
+
+fn extract_error_from_value(value: &Value) -> Option<String> {
+    let err = value.get("error")?;
+    provider_error_message(err)
+}
+
+/// Drain all complete (`\n`-terminated) lines from a raw byte buffer,
+/// decoding each line only once its bytes are complete. This keeps
+/// multi-byte UTF-8 characters split across network chunks intact.
+fn drain_complete_lines(buffer: &mut Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+        let mut line_bytes: Vec<u8> = buffer.drain(..=pos).collect();
+        line_bytes.pop(); // drop the trailing '\n'
+        lines.push(String::from_utf8_lossy(&line_bytes).into_owned());
+    }
+    lines
+}
+
+/// Resolve the accumulation key for a streamed tool call delta. Uses the
+/// explicit `index` when present, otherwise falls back to the matching id's
+/// existing position, a new position for a new id, or the current (last)
+/// call position for anonymous continuation fragments.
+fn resolve_tool_call_index(
+    accum: &std::collections::BTreeMap<u64, ToolCallAccum>,
+    delta: &DeltaToolCall,
+) -> u64 {
+    if let Some(idx) = delta.index {
+        return idx;
+    }
+    if let Some(id) = &delta.id
+        && !id.is_empty()
+    {
+        if let Some((&idx, _)) = accum.iter().find(|(_, a)| &a.id == id) {
+            return idx;
+        }
+        return accum.keys().next_back().map(|k| k + 1).unwrap_or(0);
+    }
+    accum.keys().next_back().copied().unwrap_or(0)
+}
+
+/// Accumulated state of one streaming response.
+#[derive(Debug, Default)]
+struct StreamAccumulator {
+    content: String,
+    tool_calls: std::collections::BTreeMap<u64, ToolCallAccum>,
+    usage: Option<TokenUsage>,
+    finish_reason: Option<String>,
+    done: bool,
+    event_name: Option<String>,
+}
+
+const SUCCESS_FINISH_REASONS: &[&str] = &["stop", "tool_calls", "function_call"];
+
+impl StreamAccumulator {
+    /// Process one complete SSE line (without trailing newline).
+    fn process_line<F>(&mut self, line: &str, on_token: &mut F) -> Result<()>
+    where
+        F: FnMut(&str),
+    {
+        let line = line.trim();
+        if line.is_empty() {
+            self.event_name = None;
+            return Ok(());
+        }
+        // SSE comment line.
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        if let Some(rest) = line.strip_prefix("event:") {
+            let name = rest.strip_prefix(' ').unwrap_or(rest).trim();
+            self.event_name = Some(name.to_string());
+            return Ok(());
+        }
+        let Some(rest) = line.strip_prefix("data:") else {
+            // Other SSE fields (id:, retry:) are ignored.
+            return Ok(());
+        };
+        // SSE allows either "data: {...}" or "data:{...}".
+        let data = rest.strip_prefix(' ').unwrap_or(rest);
+        let event_name = self.event_name.take();
+        self.process_data(data, event_name, on_token)
+    }
+
+    fn process_data<F>(
+        &mut self,
+        data: &str,
+        event_name: Option<String>,
+        on_token: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str),
+    {
+        let trimmed = data.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if event_name.as_deref() == Some("error") {
+            let message = serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .and_then(|v| extract_error_from_value(&v).or_else(|| provider_error_message(&v)))
+                .unwrap_or_else(|| truncated_preview(trimmed));
+            anyhow::bail!("API stream error: {}", message);
+        }
+        if trimmed == "[DONE]" {
+            self.done = true;
+            return Ok(());
+        }
+        let value: Value = serde_json::from_str(trimmed).map_err(|e| {
+            anyhow::anyhow!(
+                "invalid JSON in stream data: {} (data: {:?})",
+                e,
+                truncated_preview(trimmed)
+            )
+        })?;
+        if let Some(message) = extract_error_from_value(&value) {
+            anyhow::bail!("API stream error: {}", message);
+        }
+        let delta: StreamDelta = serde_json::from_value(value).map_err(|e| {
+            anyhow::anyhow!(
+                "unexpected stream payload: {} (data: {:?})",
+                e,
+                truncated_preview(trimmed)
+            )
+        })?;
+        if let Some(u) = &delta.usage
+            && let Some(usage) = u.to_usage()
+        {
+            self.usage = Some(usage);
+        }
+        // Only the first choice is relevant; accumulating deltas from
+        // multiple choices would mix independent completions.
+        let Some(choice) = delta.choices.first() else {
+            return Ok(());
+        };
+
+        if let Some(content) = &choice.delta.content
+            && !content.is_empty()
+        {
+            self.content.push_str(content);
+            on_token(content);
+        }
+
+        if let Some(tc_deltas) = &choice.delta.tool_calls {
+            for tc_delta in tc_deltas {
+                let idx = resolve_tool_call_index(&self.tool_calls, tc_delta);
+                let entry = self.tool_calls.entry(idx).or_default();
+
+                if let Some(id) = &tc_delta.id
+                    && !id.is_empty()
+                {
+                    entry.id = id.clone();
+                }
+                if let Some(ct) = &tc_delta.call_type
+                    && !ct.is_empty()
+                {
+                    entry.call_type = ct.clone();
+                }
+                if let Some(func) = &tc_delta.function {
+                    if let Some(name) = &func.name {
+                        if entry.name.is_empty() {
+                            entry.name = name.clone();
+                        } else if !name.is_empty() && entry.name != *name {
+                            // Continuation fragment; skip identical repeats.
+                            entry.name.push_str(name);
+                        }
+                    }
+                    if let Some(args) = &func.arguments {
+                        entry.arguments.push_str(args);
+                    }
+                }
+            }
+        }
+
+        if let Some(fr) = &choice.finish_reason
+            && !fr.is_empty()
+            && fr != "null"
+        {
+            self.finish_reason = Some(fr.clone());
+            match fr.as_str() {
+                "length" => {
+                    anyhow::bail!("stream truncated: finish_reason=length (max tokens reached)")
+                }
+                "content_filter" => {
+                    anyhow::bail!(
+                        "stream blocked by provider content filter (finish_reason=content_filter)"
+                    )
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the stream reached a normal completion: either the `[DONE]`
+    /// sentinel or a successful finish_reason.
+    fn finish_ok(&self) -> bool {
+        self.done
+            || self
+                .finish_reason
+                .as_deref()
+                .is_some_and(|r| SUCCESS_FINISH_REASONS.contains(&r))
+    }
+}
+
+/// Reconstruct and validate tool calls from accumulated deltas.
+fn rebuild_tool_calls(
+    accum: std::collections::BTreeMap<u64, ToolCallAccum>,
+) -> Result<Option<Vec<ToolCall>>> {
+    if accum.is_empty() {
+        return Ok(None);
+    }
+    let mut calls = Vec::with_capacity(accum.len());
+    for (idx, mut a) in accum {
+        if a.id.trim().is_empty() {
+            anyhow::bail!("stream produced tool call at index {idx} without an id");
+        }
+        if a.name.trim().is_empty() {
+            anyhow::bail!("stream produced tool call {} without a function name", a.id);
+        }
+        if a.arguments.trim().is_empty() {
+            a.arguments = "{}".to_string();
+        } else if let Err(e) = serde_json::from_str::<Value>(&a.arguments) {
+            anyhow::bail!(
+                "incomplete/invalid tool call arguments for {}: {}",
+                a.name,
+                e
+            );
+        }
+        let call_type = if a.call_type.trim().is_empty() {
+            "function".to_string()
+        } else {
+            a.call_type
+        };
+        calls.push(ToolCall {
+            id: a.id,
+            call_type,
+            function: ToolCallFunction {
+                name: a.name,
+                arguments: a.arguments,
+            },
+        });
+    }
+    Ok(Some(calls))
+}
+
+/// Estimate a completion's token count from its text and tool call payloads.
+fn estimate_completion_tokens(content: &str, tool_calls: Option<&[ToolCall]>) -> u64 {
+    let mut chars = content.len() as u64;
+    if let Some(calls) = tool_calls {
+        for tc in calls {
+            chars += tc.function.name.len() as u64;
+            chars += tc.function.arguments.len() as u64;
+        }
+    }
+    chars.div_ceil(4)
+}
+
+/// Estimate token usage when the provider omitted it (or returned zeros).
+fn estimate_usage(
+    messages: &[Message],
+    content: &str,
+    tool_calls: Option<&[ToolCall]>,
+) -> Option<TokenUsage> {
+    let prompt = crate::agent::estimate_messages_tokens(messages);
+    let completion = estimate_completion_tokens(content, tool_calls);
+    if prompt == 0 && completion == 0 {
+        None
+    } else {
+        Some(TokenUsage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt + completion,
+        })
+    }
 }
 
 pub struct LlmClient {
@@ -390,9 +759,17 @@ impl LlmClient {
         let mut last_error: Option<anyhow::Error> = None;
         let response = 'retry: {
             for attempt in 0..attempts {
-                let response = match self.apply_auth(build_request()).send().await {
-                    Ok(resp) => resp,
-                    Err(e) => {
+                // Bound the wait for response headers per attempt so a server
+                // that accepts the connection but never responds cannot hang
+                // the request forever.
+                let send_result = tokio::time::timeout(
+                    STREAM_RESPONSE_HEADER_TIMEOUT,
+                    self.apply_auth(build_request()).send(),
+                )
+                .await;
+                let response = match send_result {
+                    Ok(Ok(resp)) => resp,
+                    Ok(Err(e)) => {
                         let retryable = is_retryable_error(&e);
                         let err = anyhow::Error::new(e).context(format!("connecting to {}", url));
                         if !retryable || attempt + 1 >= attempts {
@@ -403,7 +780,24 @@ impl LlmClient {
                             attempt,
                             retry.base_delay_ms,
                             retry.max_delay_ms,
-                            None,
+                        ))
+                        .await;
+                        continue;
+                    }
+                    Err(_) => {
+                        let err = anyhow::anyhow!(
+                            "timed out waiting for response headers from {} after {}s",
+                            url,
+                            STREAM_RESPONSE_HEADER_TIMEOUT.as_secs()
+                        );
+                        if attempt + 1 >= attempts {
+                            return Err(err);
+                        }
+                        last_error = Some(err);
+                        sleep_backoff(compute_backoff_delay(
+                            attempt,
+                            retry.base_delay_ms,
+                            retry.max_delay_ms,
                         ))
                         .await;
                         continue;
@@ -412,20 +806,23 @@ impl LlmClient {
 
                 if !response.status().is_success() {
                     let status = response.status();
-                    let retry_after = retry_after_secs(&response);
+                    let retry_after = retry_after_delay(&response);
                     let body = response.text().await.unwrap_or_default();
                     let err = anyhow::anyhow!("API error {}: {}", status, body);
                     if !is_retryable_status(status.as_u16()) || attempt + 1 >= attempts {
                         return Err(err);
                     }
-                    last_error = Some(err);
-                    sleep_backoff(compute_backoff_delay(
+                    let delay = match compute_retry_delay(
                         attempt,
                         retry.base_delay_ms,
                         retry.max_delay_ms,
                         retry_after,
-                    ))
-                    .await;
+                    ) {
+                        Ok(delay) => delay,
+                        Err(e) => return Err(err.context(e.to_string())),
+                    };
+                    last_error = Some(err);
+                    sleep_backoff(delay).await;
                     continue;
                 }
 
@@ -434,25 +831,15 @@ impl LlmClient {
             return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("API request failed")));
         };
 
-        let mut full_content = String::new();
-        let mut tool_calls_accum: std::collections::BTreeMap<u64, ToolCallAccum> =
-            std::collections::BTreeMap::new();
-        let mut streamed_usage: Option<TokenUsage> = None;
+        let mut acc = StreamAccumulator::default();
         let mut stream = response.bytes_stream();
         use futures_util::StreamExt;
 
-        let mut buffer = String::new();
-        let mut done = false;
+        // Raw byte buffer: lines are decoded only once complete so multi-byte
+        // UTF-8 characters split across network chunks are not corrupted.
+        let mut buffer: Vec<u8> = Vec::new();
 
-        // Per-chunk timeout: if we don't receive data within this duration,
-        // the stream is stalled and we bail rather than hanging forever.
-        const STREAM_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-
-        loop {
-            if done {
-                break;
-            }
-
+        'stream: loop {
             let chunk_opt = match tokio::time::timeout(STREAM_CHUNK_TIMEOUT, stream.next()).await {
                 Ok(opt) => opt,
                 Err(_) => {
@@ -470,101 +857,45 @@ impl LlmClient {
 
             let chunk = match chunk_opt {
                 Some(c) => c.context("reading stream chunk")?,
-                None => break, // stream ended normally
+                None => break, // EOF
             };
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            buffer.extend_from_slice(&chunk);
 
-            while let Some(newline_pos) = buffer.find('\n') {
-                let line = buffer[..newline_pos].trim().to_string();
-                buffer = buffer[newline_pos + 1..].to_string();
-
-                if let Some(data) = line.strip_prefix("data: ") {
-                    if data == "[DONE]" {
-                        done = true;
-                        break;
-                    }
-
-                    if let Ok(delta) = serde_json::from_str::<StreamDelta>(data) {
-                        if let Some(u) = &delta.usage {
-                            streamed_usage = Some(u.to_usage());
-                        }
-                        for choice in &delta.choices {
-                            if let Some(content) = &choice.delta.content {
-                                full_content.push_str(content);
-                                on_token(content);
-                            }
-
-                            // Accumulate tool call deltas — the incremental index-based accumulation
-                            // pattern (streaming partial function name/arguments by index) follows
-                            // the OpenAI streaming spec as used in OpenCode
-                            // (opencode/packages/opencode/src/provider/) and Claude Code.
-                            if let Some(tc_deltas) = &choice.delta.tool_calls {
-                                for tc_delta in tc_deltas {
-                                    let idx = tc_delta.index.unwrap_or(0);
-                                    let entry = tool_calls_accum.entry(idx).or_default();
-
-                                    if let Some(id) = &tc_delta.id {
-                                        entry.id = id.clone();
-                                    }
-                                    if let Some(ct) = &tc_delta.call_type {
-                                        entry.call_type = ct.clone();
-                                    }
-                                    if let Some(func) = &tc_delta.function {
-                                        if let Some(name) = &func.name {
-                                            entry.name = name.clone();
-                                        }
-                                        if let Some(args) = &func.arguments {
-                                            entry.arguments.push_str(args);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+            for line in drain_complete_lines(&mut buffer) {
+                acc.process_line(&line, &mut on_token)?;
+                if acc.done {
+                    break 'stream;
                 }
             }
         }
 
-        // Reconstruct tool calls from accumulated deltas
-        let tool_calls = if tool_calls_accum.is_empty() {
+        // Process a final unterminated line at EOF, if any.
+        if !acc.done && !buffer.is_empty() {
+            let line = String::from_utf8_lossy(&buffer);
+            acc.process_line(&line, &mut on_token)?;
+        }
+
+        if !acc.finish_ok() {
+            anyhow::bail!("stream ended unexpectedly before completion");
+        }
+
+        let tool_calls = rebuild_tool_calls(std::mem::take(&mut acc.tool_calls))?;
+        let content = if acc.content.is_empty() {
             None
         } else {
-            let mut calls = Vec::new();
-            for accum in tool_calls_accum.values() {
-                calls.push(ToolCall {
-                    id: accum.id.clone(),
-                    call_type: accum.call_type.clone(),
-                    function: ToolCallFunction {
-                        name: accum.name.clone(),
-                        arguments: accum.arguments.clone(),
-                    },
-                });
-            }
-            Some(calls)
+            Some(acc.content)
         };
 
-        // If the provider didn't report usage, estimate it: prompt side from
-        // the request messages (~4 chars/token), completion side from what we
-        // actually received. Marked as an estimate by the caller context.
-        let usage = streamed_usage.or_else(|| {
-            if full_content.is_empty() && tool_calls_accum.is_empty() {
-                None
-            } else {
-                let prompt = crate::agent::estimate_messages_tokens(messages);
-                let completion = (full_content.len() as u64).div_ceil(4);
-                Some(TokenUsage {
-                    prompt_tokens: prompt,
-                    completion_tokens: completion,
-                    total_tokens: prompt + completion,
-                })
-            }
+        // If the provider didn't report usable usage (missing or all zeros),
+        // estimate it: prompt side from the request messages, completion side
+        // from what we actually received. Marked as an estimate by callers.
+        let usage = acc.usage.or_else(|| {
+            estimate_usage(
+                messages,
+                content.as_deref().unwrap_or(""),
+                tool_calls.as_deref(),
+            )
         });
-
-        let content = if full_content.is_empty() {
-            None
-        } else {
-            Some(full_content)
-        };
 
         Ok(ChatResult {
             content,
@@ -642,7 +973,6 @@ impl LlmClient {
                             attempt,
                             retry.base_delay_ms,
                             retry.max_delay_ms,
-                            None,
                         ))
                         .await;
                         continue;
@@ -651,20 +981,23 @@ impl LlmClient {
 
                 if !response.status().is_success() {
                     let status = response.status();
-                    let retry_after = retry_after_secs(&response);
+                    let retry_after = retry_after_delay(&response);
                     let body = response.text().await.unwrap_or_default();
                     let err = anyhow::anyhow!("API error {}: {}", status, body);
                     if !is_retryable_status(status.as_u16()) || attempt + 1 >= attempts {
                         return Err(err);
                     }
-                    last_error = Some(err);
-                    sleep_backoff(compute_backoff_delay(
+                    let delay = match compute_retry_delay(
                         attempt,
                         retry.base_delay_ms,
                         retry.max_delay_ms,
                         retry_after,
-                    ))
-                    .await;
+                    ) {
+                        Ok(delay) => delay,
+                        Err(e) => return Err(err.context(e.to_string())),
+                    };
+                    last_error = Some(err);
+                    sleep_backoff(delay).await;
                     continue;
                 }
 
@@ -678,7 +1011,17 @@ impl LlmClient {
         let choice = chat_response.choices.first();
         let content = choice.and_then(|c| c.message.content.clone());
         let tool_calls = choice.and_then(|c| c.message.tool_calls.clone());
-        let usage = chat_response.usage.as_ref().map(RawUsage::to_usage);
+        let usage = chat_response
+            .usage
+            .as_ref()
+            .and_then(RawUsage::to_usage)
+            .or_else(|| {
+                estimate_usage(
+                    messages,
+                    content.as_deref().unwrap_or(""),
+                    tool_calls.as_deref(),
+                )
+            });
 
         Ok(ChatResult {
             content,
@@ -751,7 +1094,7 @@ mod tests {
             r#"{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}"#,
         )
         .unwrap();
-        let t = u.to_usage();
+        let t = u.to_usage().unwrap();
         assert_eq!(
             (t.prompt_tokens, t.completion_tokens, t.total_tokens),
             (10, 5, 15)
@@ -760,18 +1103,53 @@ mod tests {
         // Missing total -> derived from prompt + completion
         let u: RawUsage =
             serde_json::from_str(r#"{"prompt_tokens": 7, "completion_tokens": 3}"#).unwrap();
-        let t = u.to_usage();
+        let t = u.to_usage().unwrap();
         assert_eq!(t.total_tokens, 10);
 
-        // Empty usage object -> all zeros (treated as absent by callers via total==0)
+        // Reported total smaller than prompt+completion is kept coherent.
+        let u: RawUsage = serde_json::from_str(
+            r#"{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 0}"#,
+        )
+        .unwrap();
+        let t = u.to_usage().unwrap();
+        assert_eq!(t.total_tokens, 15);
+
+        // Empty / all-zero usage object -> None (callers fall back to estimate)
         let u: RawUsage = serde_json::from_str("{}").unwrap();
-        let t = u.to_usage();
-        assert_eq!(t.total_tokens, 0);
+        assert!(u.to_usage().is_none());
+        let u: RawUsage = serde_json::from_str(
+            r#"{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}"#,
+        )
+        .unwrap();
+        assert!(u.to_usage().is_none());
 
         // ChatResponse without usage field -> None
         let resp: ChatResponse =
             serde_json::from_str(r#"{"choices": [{"message": {"content": "hi"}}]}"#).unwrap();
         assert!(resp.usage.is_none());
+    }
+
+    #[test]
+    fn estimate_usage_falls_back_when_usage_missing() {
+        let msgs = vec![Message::user("hello world")];
+        let usage = estimate_usage(&msgs, "some reply text", None).unwrap();
+        assert!(usage.prompt_tokens > 0);
+        assert!(usage.completion_tokens > 0);
+        assert_eq!(
+            usage.total_tokens,
+            usage.prompt_tokens + usage.completion_tokens
+        );
+
+        let calls = vec![ToolCall {
+            id: "call_1".into(),
+            call_type: "function".into(),
+            function: ToolCallFunction {
+                name: "read_file".into(),
+                arguments: r#"{"path":"/tmp/x"}"#.into(),
+            },
+        }];
+        let with_tools = estimate_usage(&msgs, "", Some(&calls)).unwrap();
+        assert!(with_tools.completion_tokens > 0);
     }
 
     /// Assert a backoff delay is within [expected_ms * 0.8, expected_ms * 1.2]
@@ -789,34 +1167,58 @@ mod tests {
     #[test]
     fn backoff_exponential_growth() {
         // Base 500ms doubles per attempt, capped at 8000ms.
-        assert_delay_within(compute_backoff_delay(0, 500, 8000, None), 500);
-        assert_delay_within(compute_backoff_delay(1, 500, 8000, None), 1000);
-        assert_delay_within(compute_backoff_delay(2, 500, 8000, None), 2000);
-        assert_delay_within(compute_backoff_delay(3, 500, 8000, None), 4000);
+        assert_delay_within(compute_backoff_delay(0, 500, 8000), 500);
+        assert_delay_within(compute_backoff_delay(1, 500, 8000), 1000);
+        assert_delay_within(compute_backoff_delay(2, 500, 8000), 2000);
+        assert_delay_within(compute_backoff_delay(3, 500, 8000), 4000);
     }
 
     #[test]
     fn backoff_caps_at_max_delay() {
         // 500 * 2^5 = 16000ms → capped at max_delay_ms = 8000ms.
-        assert_delay_within(compute_backoff_delay(5, 500, 8000, None), 8000);
-        assert_delay_within(compute_backoff_delay(10, 500, 8000, None), 8000);
+        assert_delay_within(compute_backoff_delay(5, 500, 8000), 8000);
+        assert_delay_within(compute_backoff_delay(10, 500, 8000), 8000);
     }
 
     #[test]
-    fn backoff_retry_after_override() {
-        // Retry-After (seconds) overrides the exponential delay, still capped
-        // at max_delay_ms (8000ms = 8s).
-        assert_delay_within(compute_backoff_delay(0, 500, 8000, Some(3)), 3000);
-        assert_delay_within(compute_backoff_delay(4, 500, 8000, Some(50)), 8000);
+    fn retry_after_override_honours_server_delay() {
+        let d = compute_retry_delay(0, 500, 8000, Some(Duration::from_secs(3))).unwrap();
+        assert_eq!(d, Duration::from_secs(3));
+        // Not capped at max_delay_ms: 50s is still honoured (no early retry).
+        let d = compute_retry_delay(4, 500, 8000, Some(Duration::from_secs(50))).unwrap();
+        assert_eq!(d, Duration::from_secs(50));
+        // Beyond the hard cap we refuse to retry rather than sleeping shorter.
+        let err = compute_retry_delay(0, 500, 8000, Some(Duration::from_secs(301))).unwrap_err();
+        assert!(err.to_string().contains("Retry-After"));
+        // Without Retry-After, exponential backoff applies as usual.
+        assert_delay_within(compute_retry_delay(0, 1000, 8000, None).unwrap(), 1000);
+    }
+
+    #[test]
+    fn parse_retry_after_seconds_and_http_date() {
+        let now = chrono::DateTime::parse_from_rfc3339("2015-10-21T07:27:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(parse_retry_after("5", now), Some(Duration::from_secs(5)));
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", now),
+            Some(Duration::from_secs(60))
+        );
+        // A date in the past means retry immediately.
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:25:00 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(parse_retry_after("", now), None);
+        assert_eq!(parse_retry_after("not-a-date", now), None);
     }
 
     #[test]
     fn backoff_jitter_bounds() {
         // Jitter must keep every sample within ±20% of the expected delay.
         for _ in 0..1000 {
-            assert_delay_within(compute_backoff_delay(0, 1000, 8000, None), 1000);
-            assert_delay_within(compute_backoff_delay(2, 500, 8000, None), 2000);
-            assert_delay_within(compute_backoff_delay(0, 500, 8000, Some(2)), 2000);
+            assert_delay_within(compute_backoff_delay(0, 1000, 8000), 1000);
+            assert_delay_within(compute_backoff_delay(2, 500, 8000), 2000);
         }
     }
 
@@ -831,5 +1233,206 @@ mod tests {
         for code in [200, 204, 301, 400, 401, 403, 404, 422] {
             assert!(!is_retryable_status(code), "{code} should not be retryable");
         }
+    }
+
+    // ── SSE parser tests ──
+
+    #[test]
+    fn drain_lines_preserves_split_utf8() {
+        let text = "data: {\"choices\":[{\"delta\":{\"content\":\"héllo\"}}]}\n";
+        let bytes = text.as_bytes();
+        // Split in the middle of the two-byte 'é' sequence.
+        let split = text.find('é').unwrap() + 1;
+        let mut buffer: Vec<u8> = bytes[..split].to_vec();
+        assert!(drain_complete_lines(&mut buffer).is_empty());
+        buffer.extend_from_slice(&bytes[split..]);
+        let lines = drain_complete_lines(&mut buffer);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("héllo"));
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn sse_data_prefix_with_or_without_space() {
+        let mut acc = StreamAccumulator::default();
+        let mut tokens = Vec::new();
+        let mut cb = |t: &str| tokens.push(t.to_string());
+        acc.process_line(r#"data: {"choices":[{"delta":{"content":"hi"}}]}"#, &mut cb)
+            .unwrap();
+        acc.process_line(r#"data:{"choices":[{"delta":{"content":"!"}}]}"#, &mut cb)
+            .unwrap();
+        assert_eq!(acc.content, "hi!");
+        assert_eq!(tokens, vec!["hi", "!"]);
+    }
+
+    #[test]
+    fn sse_only_first_choice_processed() {
+        let mut acc = StreamAccumulator::default();
+        let mut cb = |_t: &str| {};
+        acc.process_line(
+            r#"data: {"choices":[{"delta":{"content":"first"}},{"delta":{"content":"second"}}]}"#,
+            &mut cb,
+        )
+        .unwrap();
+        assert_eq!(acc.content, "first");
+    }
+
+    #[test]
+    fn sse_error_object_is_reported() {
+        let mut acc = StreamAccumulator::default();
+        let mut cb = |_t: &str| {};
+        let err = acc
+            .process_line(r#"data: {"error":{"message":"rate limited"}}"#, &mut cb)
+            .unwrap_err();
+        assert!(err.to_string().contains("rate limited"));
+        let err = acc
+            .process_line(r#"data: {"error":"bad request"}"#, &mut cb)
+            .unwrap_err();
+        assert!(err.to_string().contains("bad request"));
+    }
+
+    #[test]
+    fn sse_error_event_is_reported() {
+        let mut acc = StreamAccumulator::default();
+        let mut cb = |_t: &str| {};
+        acc.process_line("event: error", &mut cb).unwrap();
+        let err = acc
+            .process_line(r#"data: {"message":"upstream failed"}"#, &mut cb)
+            .unwrap_err();
+        assert!(err.to_string().contains("upstream failed"));
+    }
+
+    #[test]
+    fn sse_invalid_json_returns_error_with_preview() {
+        let mut acc = StreamAccumulator::default();
+        let mut cb = |_t: &str| {};
+        let err = acc.process_line("data: {not json", &mut cb).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("invalid JSON"));
+        assert!(msg.contains("{not json"));
+    }
+
+    #[test]
+    fn sse_finish_reason_errors_and_completion() {
+        let mut acc = StreamAccumulator::default();
+        let mut cb = |_t: &str| {};
+        // Clean EOF without DONE or finish_reason is incomplete.
+        assert!(!acc.finish_ok());
+        acc.process_line(
+            r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            &mut cb,
+        )
+        .unwrap();
+        assert!(acc.finish_ok());
+
+        let mut acc = StreamAccumulator::default();
+        let err = acc
+            .process_line(
+                r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+                &mut cb,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("truncated"));
+
+        let mut acc = StreamAccumulator::default();
+        let err = acc
+            .process_line(
+                r#"data: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}"#,
+                &mut cb,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("content filter"));
+
+        let mut acc = StreamAccumulator::default();
+        acc.process_line("data: [DONE]", &mut cb).unwrap();
+        assert!(acc.done);
+        assert!(acc.finish_ok());
+    }
+
+    #[test]
+    fn sse_tool_call_accumulation_and_validation() {
+        let mut acc = StreamAccumulator::default();
+        let mut cb = |_t: &str| {};
+        // No index on any delta: id establishes call 0, then continuations
+        // attach to the same call rather than spawning new ones.
+        acc.process_line(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_","arguments":"{\"pa"}}]}}]}"#,
+            &mut cb,
+        )
+        .unwrap();
+        acc.process_line(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"file","arguments":"th\":\"/tmp\"}"}}]}}]}"#,
+            &mut cb,
+        )
+        .unwrap();
+        // Identical repeated name must not be duplicated.
+        acc.process_line(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"read_file"}}]}}]}"#,
+            &mut cb,
+        )
+        .unwrap();
+        let calls = rebuild_tool_calls(std::mem::take(&mut acc.tool_calls))
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].function.name, "read_file");
+        assert_eq!(calls[0].function.arguments, r#"{"path":"/tmp"}"#);
+    }
+
+    #[test]
+    fn sse_tool_call_empty_args_defaults_to_object() {
+        let mut acc = StreamAccumulator::default();
+        let mut cb = |_t: &str| {};
+        acc.process_line(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","function":{"name":"ping","arguments":""}}]}}]}"#,
+            &mut cb,
+        )
+        .unwrap();
+        let calls = rebuild_tool_calls(std::mem::take(&mut acc.tool_calls))
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls[0].function.arguments, "{}");
+    }
+
+    #[test]
+    fn sse_tool_call_invalid_args_rejected() {
+        let mut acc = StreamAccumulator::default();
+        let mut cb = |_t: &str| {};
+        acc.process_line(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_3","function":{"name":"x","arguments":"{\"a\":"}}]}}]}"#,
+            &mut cb,
+        )
+        .unwrap();
+        let err = rebuild_tool_calls(std::mem::take(&mut acc.tool_calls)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("incomplete/invalid tool call arguments")
+        );
+    }
+
+    #[test]
+    fn sse_tool_call_missing_id_or_name_rejected() {
+        let mut accum = std::collections::BTreeMap::new();
+        accum.insert(
+            0,
+            ToolCallAccum {
+                name: "x".into(),
+                arguments: "{}".into(),
+                ..Default::default()
+            },
+        );
+        assert!(rebuild_tool_calls(accum).is_err());
+
+        let mut accum = std::collections::BTreeMap::new();
+        accum.insert(
+            0,
+            ToolCallAccum {
+                id: "call_4".into(),
+                arguments: "{}".into(),
+                ..Default::default()
+            },
+        );
+        assert!(rebuild_tool_calls(accum).is_err());
     }
 }

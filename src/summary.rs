@@ -62,9 +62,9 @@ fn build_summary_prompt(messages: &[Message]) -> String {
         }
     }
 
-    // Truncate total conversation if very long
+    // Truncate total conversation if very long, keeping the most recent turns.
     let conversation = turns.join("\n\n");
-    let conversation = truncate_chars(&conversation, 8000);
+    let conversation = truncate_chars_tail(&conversation, 8000);
 
     format!(
         "Summarize this session in 3-5 concise bullet points. \
@@ -118,6 +118,17 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+/// Keep the last `max` chars of a string without splitting a UTF-8 code point.
+/// Used for conversation logs so recent turns survive truncation.
+fn truncate_chars_tail(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        s.to_string()
+    } else {
+        s.chars().skip(count - max).collect()
+    }
+}
+
 /// Render conversation turns for compaction, preserving the detail an agent
 /// needs to keep working: tool calls (name + arguments) and tool results, not
 /// just "[used tools]". Each message is individually truncated to bound size.
@@ -165,7 +176,7 @@ fn build_compaction_prompt(messages: &[Message]) -> String {
          important command/tool results and errors, and any open or pending \
          tasks. Prefer specifics (names, paths, values) over generalities. Do \
          not add commentary.\n\n{}",
-        truncate_chars(&conversation, 16_000)
+        truncate_chars_tail(&conversation, 16_000)
     )
 }
 
@@ -269,6 +280,46 @@ mod tests {
         assert_eq!(out.chars().count(), 5);
         // Short strings pass through untouched.
         assert_eq!(truncate_chars("hi", 10), "hi");
+    }
+
+    #[test]
+    fn truncate_chars_tail_is_utf8_safe_and_keeps_end() {
+        let s = "héllo wörld ✨ über";
+        let out = truncate_chars_tail(s, 5);
+        assert_eq!(out.chars().count(), 5);
+        assert!(s.ends_with(&out));
+        assert!(out.ends_with("über"));
+        assert_eq!(truncate_chars_tail("hi", 10), "hi");
+    }
+
+    #[test]
+    fn summary_prompt_keeps_recent_turn_when_over_cap() {
+        let filler = "x".repeat(600);
+        let mut messages = vec![Message::system("system")];
+        messages.push(Message::user(format!("EARLY_MARKER {}", filler)));
+        for i in 0..18 {
+            messages.push(Message::user(format!("turn {} {}", i, filler)));
+        }
+        messages.push(Message::user(format!("RECENT_MARKER {}", filler)));
+
+        let prompt = build_summary_prompt(&messages);
+        assert!(!prompt.contains("EARLY_MARKER"));
+        assert!(prompt.contains("RECENT_MARKER"));
+    }
+
+    #[test]
+    fn compaction_prompt_keeps_recent_turn_when_over_cap() {
+        let filler = "x".repeat(1000);
+        let mut messages = vec![Message::system("system")];
+        messages.push(Message::user(format!("EARLY_MARKER {}", filler)));
+        for i in 0..18 {
+            messages.push(Message::user(format!("turn {} {}", i, filler)));
+        }
+        messages.push(Message::user(format!("RECENT_MARKER {}", filler)));
+
+        let prompt = build_compaction_prompt(&messages);
+        assert!(!prompt.contains("EARLY_MARKER"));
+        assert!(prompt.contains("RECENT_MARKER"));
     }
 
     #[test]

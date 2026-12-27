@@ -43,28 +43,63 @@ fn ensure_private_dir(dir: &std::path::Path) -> Result<()> {
 }
 
 /// Write `content` to `path`, restricting the file to 0o600 on Unix (also
-/// fixing pre-existing permissions).
+/// fixing pre-existing permissions). On Unix the write is atomic: content is
+/// written to a same-directory temp file, flushed + synced, then renamed over
+/// the target so a crash cannot leave a truncated file.
 fn write_private_file(path: &std::path::Path, content: &str) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(PRIVATE_FILE_MODE)
-            .open(path)
-            .with_context(|| format!("writing {}", path.display()))?;
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(PRIVATE_FILE_MODE));
-        file.write_all(content.as_bytes())
-            .with_context(|| format!("writing {}", path.display()))?;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        let tmp_path = dir.join(format!(
+            ".tmp.{}.{}.{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+            file_name
+        ));
+
+        if let Err(e) = write_private_file_temp(&tmp_path, path, content) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e).with_context(|| format!("writing {}", path.display()));
+        }
+        crate::home::set_private_file_perms(path);
         Ok(())
     }
     #[cfg(not(unix))]
     {
         std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))
     }
+}
+
+/// Write `content` to the private temp file `tmp_path`, sync it, and rename it
+/// over `target` (0600 on Unix).
+#[cfg(unix)]
+fn write_private_file_temp(
+    tmp_path: &std::path::Path,
+    target: &std::path::Path,
+    content: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(PRIVATE_FILE_MODE)
+        .open(tmp_path)?;
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(PRIVATE_FILE_MODE));
+    file.write_all(content.as_bytes())?;
+    file.flush()?;
+    file.sync_data()?;
+    drop(file);
+    std::fs::rename(tmp_path, target)?;
+    let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(PRIVATE_FILE_MODE));
+    Ok(())
 }
 
 // ── Data model ──
@@ -747,5 +782,39 @@ mod tests {
             std::fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
             0o700
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_file_atomic_replaces_without_temp_leftovers() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kstore.json");
+        write_private_file(&path, r#"{"entries":{}}"#).unwrap();
+        write_private_file(&path, r#"{"entries":{"k":{}}}"#).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"entries":{"k":{}}}"#
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "temp file should be renamed away");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_file_cleans_temp_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep"), "x").unwrap();
+
+        assert!(write_private_file(&target, "new").is_err());
+        assert_eq!(std::fs::read_to_string(target.join("keep")).unwrap(), "x");
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1);
     }
 }

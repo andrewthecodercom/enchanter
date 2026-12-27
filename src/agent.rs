@@ -52,6 +52,44 @@ const BUILTIN_TOOLS: &[&str] = &[
 /// Built-in tools that are read-only and never require approval.
 const READONLY_TOOLS: &[&str] = &["read_file", "search_files", "list_directory"];
 
+/// Prefix of the synthetic user message injected near the turn limit.
+const SOFT_LIMIT_NUDGE_PREFIX: &str = "[System] You have ";
+/// Prefix of the synthetic user message standing in for compacted history.
+const COMPACTION_SUMMARY_PREFIX: &str =
+    "[Summary of earlier conversation, condensed to save context]";
+
+/// Whether `msg` is a synthetic user message injected by the harness (a
+/// soft-limit nudge or a compaction summary) rather than typed by the user.
+fn is_synthetic_user(msg: &Message) -> bool {
+    if msg.role != "user" {
+        return false;
+    }
+    msg.content.as_deref().is_some_and(|content| {
+        content.starts_with(SOFT_LIMIT_NUDGE_PREFIX)
+            || content.starts_with(COMPACTION_SUMMARY_PREFIX)
+    })
+}
+
+/// Whether `msg` is a real user message (not harness-injected).
+fn is_real_user(msg: &Message) -> bool {
+    msg.role == "user" && !is_synthetic_user(msg)
+}
+
+/// Index of the most recent real user message, skipping synthetic nudges and
+/// compaction summaries.
+fn last_real_user_index(messages: &[Message]) -> Option<usize> {
+    messages.iter().rposition(is_real_user)
+}
+
+/// Recover the name prefix from a generated `{name}_{uuid}` session ID, if any.
+fn session_name_from_id(id: &str) -> Option<String> {
+    let (prefix, suffix) = id.rsplit_once('_')?;
+    if prefix.is_empty() || uuid::Uuid::parse_str(suffix).is_err() {
+        return None;
+    }
+    Some(prefix.to_string())
+}
+
 /// Decide whether a tool call must be paused for human approval.
 ///
 /// Only consulted when the flag is on: one of the mutating built-ins, an MCP
@@ -144,6 +182,9 @@ pub struct AgentSession {
     /// Context window size reported by the provider's /models endpoint,
     /// if queried successfully. Layered under config-declared context_window.
     api_context_size: Option<u64>,
+    /// Session name prefix requested at construction, reused by `clear()` so a
+    /// named session keeps its prefix after resetting.
+    session_name: Option<String>,
     /// Tool-approval channel, set per-invocation by
     /// `chat_events_spawned_with_approval` (not part of SessionOptions).
     /// `approval_tx` keeps the sender alive so the agent's receiver doesn't
@@ -262,6 +303,7 @@ impl AgentSession {
             token_usage: TokenUsage::default(),
             last_usage: None,
             api_context_size: None,
+            session_name,
             approval_tx: None,
             approval_rx: None,
         })
@@ -290,8 +332,9 @@ impl AgentSession {
             no_stream,
             no_tools,
             system_override,
-            session_name: _,
+            session_name,
         } = options;
+        let session_name = session_name.or_else(|| session_name_from_id(session_id));
         let client = LlmClient::with_headers(
             &resolved.base_url,
             resolved.api_key.as_deref(),
@@ -350,6 +393,7 @@ impl AgentSession {
             token_usage: TokenUsage::default(),
             last_usage: None,
             api_context_size: None,
+            session_name,
             approval_tx: None,
             approval_rx: None,
         })
@@ -539,13 +583,8 @@ impl AgentSession {
                 return Err(Box::new((self, e)));
             }
             self.messages.push(user_msg);
-        } else {
-            let last_user_idx = self.messages.iter().rposition(|m| m.role == "user");
-            if let Some(idx) = last_user_idx
-                && idx + 1 < self.messages.len()
-            {
-                self.messages.truncate(idx + 1);
-            }
+        } else if let Err(e) = self.truncate_for_retry() {
+            return Err(Box::new((self, e)));
         }
         let (tx, rx) = mpsc::unbounded_channel();
         let handle = tokio::spawn(async move {
@@ -562,12 +601,7 @@ impl AgentSession {
     /// Retry the last message, emitting events through a channel.
     #[allow(dead_code)]
     pub async fn retry_events(&mut self) -> Result<(ChatResult, mpsc::UnboundedReceiver<Event>)> {
-        let last_user_idx = self.messages.iter().rposition(|m| m.role == "user");
-        if let Some(idx) = last_user_idx
-            && idx + 1 < self.messages.len()
-        {
-            self.messages.truncate(idx + 1);
-        }
+        self.truncate_for_retry()?;
         let (tx, rx) = mpsc::unbounded_channel();
         let result = self.run_agent_loop_events(&tx).await?;
         Ok((result, rx))
@@ -576,25 +610,34 @@ impl AgentSession {
     /// Continue from existing messages (e.g., /retry).
     #[expect(dead_code)]
     pub async fn retry(&mut self) -> Result<ChatResult> {
-        // Remove everything after last user message, then re-run
-        let last_user_idx = self.messages.iter().rposition(|m| m.role == "user");
-        if let Some(idx) = last_user_idx
-            && idx + 1 < self.messages.len()
-        {
-            self.messages.truncate(idx + 1);
-        }
+        // Remove everything after last real user message, then re-run
+        self.truncate_for_retry()?;
         self.run_agent_loop().await
     }
 
-    /// Undo the last exchange (remove everything after and including last user message).
-    pub fn undo(&mut self) -> bool {
-        let last_user_idx = self.messages.iter().rposition(|m| m.role == "user");
-        if let Some(idx) = last_user_idx {
-            self.messages.truncate(idx);
-            true
-        } else {
-            false
+    /// Drop everything after the last real user message (skipping synthetic
+    /// nudges/summaries) from both the live window and the session file.
+    fn truncate_for_retry(&mut self) -> Result<bool> {
+        let Some(idx) = last_real_user_index(&self.messages) else {
+            self.session.truncate_from_last_user(false)?;
+            return Ok(false);
+        };
+        if idx + 1 < self.messages.len() {
+            self.messages.truncate(idx + 1);
         }
+        self.session.truncate_from_last_user(false)?;
+        Ok(true)
+    }
+
+    /// Undo the last exchange (remove everything after and including last real
+    /// user message) from both the live window and the session file.
+    pub fn undo(&mut self) -> Result<bool> {
+        let Some(idx) = last_real_user_index(&self.messages) else {
+            return Ok(false);
+        };
+        self.session.truncate_from_last_user(true)?;
+        self.messages.truncate(idx);
+        Ok(true)
     }
 
     /// Clear conversation and start a new session.
@@ -610,16 +653,17 @@ impl AgentSession {
                 &self.resolved.model,
             ),
         };
-        self.messages = vec![Message::system(&fresh_prompt)];
-        match Session::new(&self.resolved.model) {
-            Ok(mut new_session) => {
-                if let Err(e) = new_session.append(&self.messages[0]) {
-                    eprintln!("{} Could not create session: {}", "Warning:".yellow(), e);
-                }
-                self.session = new_session;
-            }
-            Err(e) => eprintln!("{} Could not create session: {}", "Warning:".yellow(), e),
-        }
+        let system_msg = Message::system(&fresh_prompt);
+        let mut new_session = match &self.session_name {
+            Some(name) => Session::new_named(&self.resolved.model, name)?,
+            None => Session::new(&self.resolved.model)?,
+        };
+        new_session.append(&system_msg)?;
+        self.messages = vec![system_msg];
+        self.session = new_session;
+        self.tool_cache = ToolResultCache::default();
+        self.token_usage = TokenUsage::default();
+        self.last_usage = None;
         Ok(())
     }
 
@@ -649,6 +693,8 @@ impl AgentSession {
             new_resolved.extra_headers.clone(),
         );
         self.resolved = new_resolved;
+        // Provider-queried context size belongs to the previous model.
+        self.api_context_size = None;
 
         // Refresh system prompt to update the Model: line
         if self.system_override.is_none() {
@@ -773,8 +819,8 @@ impl AgentSession {
                 {
                     soft_limit_triggered = true;
                     let nudge = format!(
-                        "[System] You have {} turns remaining before the hard limit. Wrap up now: produce a final text response without any tool calls.",
-                        turns_remaining,
+                        "{}{} turns remaining before the hard limit. Wrap up now: produce a final text response without any tool calls.",
+                        SOFT_LIMIT_NUDGE_PREFIX, turns_remaining,
                     );
                     self.messages.push(Message::user(&nudge));
                 }
@@ -1164,11 +1210,22 @@ fn compaction_split(messages: &[Message], keep_last_turns: usize) -> Option<usiz
         return None;
     }
     let naive = n.saturating_sub(keep_last_turns).max(1);
-    // Walk forward to the first clean user-turn boundary.
-    (naive..n)
-        .find(|&i| messages[i].role == "user")
+    // keep_last_turns = 0 leaves no verbatim tail; preserve no-compaction.
+    if naive >= n {
+        return None;
+    }
+    // Prefer the first clean real-user boundary at or after `naive`.
+    if let Some(split) = (naive..n)
+        .find(|&i| is_real_user(&messages[i]))
         // Need at least one non-system message before the split to summarize.
         .filter(|&i| i >= 2)
+    {
+        return Some(split);
+    }
+    // The tail may be entirely assistant/tool messages after the last user
+    // turn (e.g. a long tool loop). Fall back to the latest real-user boundary
+    // before `naive` rather than giving up on compaction.
+    (2..naive).rev().find(|&i| is_real_user(&messages[i]))
 }
 
 /// Build the compacted message window: system prompt, a synthetic summary
@@ -1177,8 +1234,8 @@ fn apply_compaction(messages: &[Message], split: usize, summary: &str) -> Vec<Me
     let mut out = Vec::with_capacity(messages.len() - split + 2);
     out.push(messages[0].clone());
     out.push(Message::user(format!(
-        "[Summary of earlier conversation, condensed to save context]\n{}",
-        summary
+        "{}\n{}",
+        COMPACTION_SUMMARY_PREFIX, summary
     )));
     out.extend_from_slice(&messages[split..]);
     out
@@ -1188,6 +1245,7 @@ fn apply_compaction(messages: &[Message], split: usize, summary: &str) -> Vec<Me
 mod tests {
     use super::*;
     use crate::api::{ToolCall, ToolCallFunction};
+    use crate::session::SessionEntry;
 
     fn tool_call(id: &str) -> ToolCall {
         ToolCall {
@@ -1197,6 +1255,47 @@ mod tests {
                 name: "exec_command".to_string(),
                 arguments: "{\"command\":\"ls\"}".to_string(),
             },
+        }
+    }
+
+    fn test_agent(session: Session, session_name: Option<String>) -> AgentSession {
+        let resolved = ResolvedModel {
+            model: "test-model".into(),
+            base_url: "http://127.0.0.1:9/v1/chat/completions".into(),
+            api_key: None,
+            extra_headers: vec![],
+            context_window: None,
+        };
+        let client = LlmClient::with_headers(
+            &resolved.base_url,
+            resolved.api_key.as_deref(),
+            &resolved.model,
+            resolved.extra_headers.clone(),
+        );
+        AgentSession {
+            config: Config::default(),
+            soul: Soul {
+                content: "test soul".into(),
+                source: PathBuf::from("test"),
+            },
+            memory: MemoryStore::default(),
+            kstore: KnowledgeStore::default(),
+            skills: SkillsIndex::default(),
+            mcp: McpManager::new(),
+            messages: vec![Message::system("SYSTEM")],
+            resolved,
+            client,
+            session,
+            no_stream: true,
+            no_tools: true,
+            system_override: Some("SYSTEM".into()),
+            tool_cache: ToolResultCache::default(),
+            token_usage: TokenUsage::default(),
+            last_usage: None,
+            api_context_size: None,
+            session_name,
+            approval_tx: None,
+            approval_rx: None,
         }
     }
 
@@ -1456,5 +1555,229 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("rejected"), "got: {}", err);
+    }
+
+    #[test]
+    fn synthetic_user_messages_are_skipped_for_last_real_user() {
+        let summary = format!("{}\nold summary", COMPACTION_SUMMARY_PREFIX);
+        let nudge = format!("{}1 turns remaining...", SOFT_LIMIT_NUDGE_PREFIX);
+        let messages = vec![
+            Message::system("SYSTEM"),
+            Message::user("q1"),
+            Message::assistant("a1"),
+            Message::user(summary),
+            Message::assistant("after summary"),
+            Message::user("q2"),
+            Message::assistant("a2"),
+            Message::user(nudge),
+        ];
+        assert!(is_synthetic_user(&messages[3]));
+        assert!(is_synthetic_user(&messages[7]));
+        assert!(is_real_user(&messages[1]));
+        assert!(is_real_user(&messages[5]));
+        assert!(!is_synthetic_user(&messages[2]));
+        assert_eq!(last_real_user_index(&messages), Some(5));
+        assert_eq!(last_real_user_index(&messages[..4]), Some(1));
+        assert_eq!(last_real_user_index(&messages[..2]), Some(1));
+        assert_eq!(last_real_user_index(&messages[..1]), None);
+    }
+
+    #[test]
+    fn undo_truncates_messages_and_persists_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = crate::session::Session::new_in_dir("m", dir.path(), None).unwrap();
+        session.append(&Message::user("q1")).unwrap();
+        session.append(&Message::assistant("a1")).unwrap();
+        session.append(&Message::user("q2")).unwrap();
+        session.append(&Message::assistant("a2")).unwrap();
+        let id = session.id().to_string();
+        let mut agent = test_agent(session, None);
+        agent.messages = vec![
+            Message::system("SYSTEM"),
+            Message::user("q1"),
+            Message::assistant("a1"),
+            Message::user("q2"),
+            Message::assistant("a2"),
+        ];
+
+        assert!(agent.undo().unwrap());
+        assert_eq!(agent.messages.len(), 3);
+        assert_eq!(agent.messages[2].content.as_deref(), Some("a1"));
+        let entries = crate::session::Session::load_from_dir(&id, dir.path()).unwrap();
+        assert_eq!(entries.len(), 3); // meta + q1 + a1
+        assert!(
+            !entries
+                .iter()
+                .any(|e| matches!(e, SessionEntry::User { content } if content == "q2"))
+        );
+
+        assert!(agent.undo().unwrap());
+        assert_eq!(agent.messages.len(), 1);
+        let entries = crate::session::Session::load_from_dir(&id, dir.path()).unwrap();
+        assert_eq!(entries.len(), 1); // meta only
+
+        assert!(!agent.undo().unwrap());
+        assert_eq!(agent.messages.len(), 1);
+    }
+
+    #[test]
+    fn retry_truncates_after_last_real_user_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = crate::session::Session::new_in_dir("m", dir.path(), None).unwrap();
+        session.append(&Message::user("q1")).unwrap();
+        session.append(&Message::assistant("a1")).unwrap();
+        session.append(&Message::user("q2")).unwrap();
+        session.append(&Message::assistant("a2")).unwrap();
+        let id = session.id().to_string();
+        let mut agent = test_agent(session, None);
+        agent.messages = vec![
+            Message::system("SYSTEM"),
+            Message::user("q1"),
+            Message::assistant("a1"),
+            Message::user(format!("{}\nold summary", COMPACTION_SUMMARY_PREFIX)),
+            Message::assistant("a1.5"),
+            Message::user("q2"),
+            Message::assistant("a2"),
+            Message::user(format!("{}1 turns remaining...", SOFT_LIMIT_NUDGE_PREFIX)),
+        ];
+
+        assert!(agent.truncate_for_retry().unwrap());
+        // Kept through q2 (index 5); a2 and the synthetic nudge are dropped.
+        assert_eq!(agent.messages.len(), 6);
+        assert_eq!(agent.messages[5].content.as_deref(), Some("q2"));
+        assert!(
+            agent.messages[3]
+                .content
+                .as_deref()
+                .is_some_and(|c| c.starts_with(COMPACTION_SUMMARY_PREFIX))
+        );
+
+        let entries = crate::session::Session::load_from_dir(&id, dir.path()).unwrap();
+        assert_eq!(entries.len(), 4); // meta + q1 + a1 + q2
+        assert!(matches!(entries.last(), Some(SessionEntry::User { content }) if content == "q2"));
+        assert!(
+            !entries
+                .iter()
+                .any(|e| matches!(e, SessionEntry::Assistant { content } if content == "a2"))
+        );
+    }
+
+    #[test]
+    fn split_falls_back_to_latest_real_user_before_naive_for_tool_only_tail() {
+        let h = vec![
+            Message::system("SYSTEM"),                                 // 0
+            Message::user("q1"),                                       // 1
+            Message::assistant_with_tools(vec![tool_call("a")], None), // 2
+            Message::tool_result("a", "result a"),                     // 3
+            Message::assistant("answer1"),                             // 4
+            Message::user("q2"),                                       // 5
+            Message::assistant_with_tools(vec![tool_call("b")], None), // 6
+            Message::tool_result("b", "result b"),                     // 7
+            Message::assistant("answer2"),                             // 8
+            Message::assistant("tail 1"),                              // 9
+            Message::assistant("tail 2"),                              // 10
+        ];
+        // keep_last_turns=3 -> naive=8; no real user at/after 8, so fall back
+        // to the latest real user before naive (q2 at index 5).
+        let split = compaction_split(&h, 3).unwrap();
+        assert_eq!(split, 5);
+        assert_eq!(h[split].role, "user");
+        assert_eq!(h[split].content.as_deref(), Some("q2"));
+    }
+
+    #[test]
+    fn split_skips_synthetic_user_boundaries() {
+        let h = vec![
+            Message::system("SYSTEM"),
+            Message::user("q1"),
+            Message::assistant("a1"),
+            Message::user("q2"),
+            Message::assistant("a2"),
+            Message::user(format!("{}\nold summary", COMPACTION_SUMMARY_PREFIX)),
+            Message::assistant("tail 1"),
+            Message::assistant("tail 2"),
+        ];
+        // naive = 8 - 2 = 6; forward finds no real user, fallback skips the
+        // synthetic summary at 5 and picks q2 at 3.
+        let split = compaction_split(&h, 2).unwrap();
+        assert_eq!(split, 3);
+        assert_eq!(h[split].content.as_deref(), Some("q2"));
+    }
+
+    #[test]
+    fn clear_resets_state_and_preserves_session_name_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = crate::session::Session::new_in_dir("m", dir.path(), None).unwrap();
+        let mut agent = test_agent(session, Some("cleartest".to_string()));
+        agent.messages = vec![
+            Message::system("SYSTEM"),
+            Message::user("q1"),
+            Message::assistant("a1"),
+        ];
+        let args = serde_json::json!({"path": "/tmp/test.txt"});
+        agent.tool_cache.insert("read_file", &args, "cached");
+        agent.token_usage = TokenUsage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+        };
+        agent.last_usage = Some(TokenUsage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+        });
+
+        agent.clear().unwrap();
+        assert_eq!(agent.messages.len(), 1);
+        assert_eq!(agent.messages[0].role, "system");
+        assert_eq!(agent.messages[0].content.as_deref(), Some("SYSTEM"));
+        assert!(agent.tool_cache.get("read_file", &args).is_none());
+        assert_eq!(agent.token_usage.total_tokens, 0);
+        assert!(agent.last_usage.is_none());
+        assert!(
+            agent.session.id().starts_with("cleartest_"),
+            "id={}",
+            agent.session.id()
+        );
+        let path = agent.session.path().clone();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("SYSTEM"));
+        // Clean up the session file created in the default sessions directory.
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn switch_model_clears_cached_api_context_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = crate::session::Session::new_in_dir("m", dir.path(), None).unwrap();
+        let mut agent = test_agent(session, None);
+        agent.api_context_size = Some(128_000);
+
+        agent.switch_model("new-model").unwrap();
+        assert!(agent.api_context_size.is_none());
+        assert_eq!(agent.resolved.model, "new-model");
+    }
+
+    #[test]
+    fn session_name_from_id_recovers_named_prefix() {
+        let id = format!("enchanter_tui_{}", uuid::Uuid::new_v4());
+        assert_eq!(session_name_from_id(&id).as_deref(), Some("enchanter_tui"));
+        let bare = uuid::Uuid::new_v4().to_string();
+        assert_eq!(session_name_from_id(&bare), None);
+    }
+
+    #[test]
+    fn nudge_and_compaction_summary_prefixes_are_recognized() {
+        let nudge = format!(
+            "{}{} turns remaining before the hard limit.",
+            SOFT_LIMIT_NUDGE_PREFIX, 3
+        );
+        assert!(is_synthetic_user(&Message::user(&nudge)));
+        let summary = format!("{}\nsummary", COMPACTION_SUMMARY_PREFIX);
+        assert!(is_synthetic_user(&Message::user(&summary)));
+        assert!(is_synthetic_user(&Message::user(format!(
+            "{}\nthis is a real-looking summary",
+            "[Summary of earlier conversation, condensed to save context]"
+        ))));
     }
 }
