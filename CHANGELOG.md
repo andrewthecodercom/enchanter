@@ -24,8 +24,19 @@ Security hardening, web lifecycle fixes, and memory data-loss fixes from the
   dropping events.
 
 ### Changed
-- Landlock sandbox requires Landlock ABI V9 (`ResolveUnix`) and full
-  enforcement; pathname Unix-domain socket connects are denied.
+- Landlock sandbox enforcement is tiered by kernel ABI: V1+ filesystem
+  confinement, V4+ denies TCP bind/connect, V6+ scopes abstract Unix sockets
+  and signals, V9+ denies pathname Unix-domain socket connects.
+- Sandbox and stdio MCP environments are cleared and rebuilt from a safe
+  allowlist plus configured passthrough/config env; `/proc` is no longer
+  readable inside the sandbox.
+- `exec_command` captures bounded output per stream and kills its Unix
+  process group on timeout and after shell exit so background descendants do
+  not survive.
+- Unix file tools use component-wise `openat(O_NOFOLLOW)` relative to the
+  allowed root for reads/writes/edits/search reads to close the validation-to-
+  open race; `list_directory` remains path-based metadata listing.
+- Removed `.vscode/` settings.
 - Default `security.allowed_paths` is now the current working directory rather
   than all of `$HOME`; file tools always deny access to `~/.enchanter` /
   `ENCHANTER_HOME`.

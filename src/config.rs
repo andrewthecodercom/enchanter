@@ -355,10 +355,11 @@ pub struct SecurityConfig {
     pub trusted_providers: Vec<String>,
 
     /// Environment variables that are allowed to pass through to the sandboxed
-    /// shell. By default, known secret-carrying variables (API keys, tokens,
-    /// secrets) are stripped. Add specific variable names here to allow them
-    /// through (e.g., a project-specific key like `FAL_KEY` for the fal MCP
-    /// server). Wildcard patterns are not supported; exact names only.
+    /// shell in addition to the built-in safe allowlist (PATH, HOME, locale/
+    /// terminal basics). Everything else — including API keys and tokens — is
+    /// not inherited. Add specific variable names here to allow them through
+    /// (e.g., a project-specific key like `FAL_KEY` for the fal MCP server).
+    /// Wildcard patterns are not supported; exact names only.
     #[serde(default)]
     pub sandbox_passthrough_env: Vec<String>,
 

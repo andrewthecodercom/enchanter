@@ -46,12 +46,13 @@ it). The sandbox restricts:
 
 | Capability | Enforced? | Notes |
 |---|---|---|
-| File reads | ✅ | Only `security.allowed_paths` (default: current working directory) plus system dirs (`/usr`, `/bin`, `/lib` …) |
+| File reads | ✅ | Only `security.allowed_paths` (default: current working directory) plus system dirs (`/usr`, `/bin`, `/lib` …); `/proc` is deliberately not readable |
 | File writes | ✅ | Only `security.allowed_paths`, **not** system dirs |
-| Pathname Unix sockets | ✅ | Requires Landlock ABI V9 (`ResolveUnix`); sockets inside allowed/scratch paths are denied too |
-| Network egress / abstract sockets / signals | ❌ | Landlock filesystem rules do not stop TCP egress, abstract Unix sockets, or same-user signals |
+| Pathname Unix sockets | ✅ (ABI V9+) | Requires Landlock ABI V9 (`ResolveUnix`); sockets inside allowed/scratch paths are denied too. Older ABIs do not enforce this layer. |
+| TCP egress / bind | ✅ (ABI V4+) | `AccessNet` bind/connect are handled with no port rules, denying all TCP networking on kernels with ABI V4+ |
+| Abstract sockets / signals | ✅ (ABI V6+) | `Scope` denies abstract Unix-socket connects and signals sent outside the sandbox domain on ABI V6+ |
 | Process / syscall surface | ❌ | Landlock does not restrict forks, exec of allowed binaries, or syscalls. A malicious prompt could still burn CPU or spawn processes. |
-| Environment scrubbing | ⚠️ | Child env scrubbing is a substring denylist, not complete; `/proc` is readable inside the sandbox, and MCP stdio servers inherit the full parent environment. |
+| Environment scrubbing | ✅ | Child env is cleared and rebuilt from a safe allowlist (`PATH`, `HOME`, locale/terminal basics) plus exact `sandbox_passthrough_env` names; stdio MCP servers use the same base allowlist plus configured env. |
 | Key exfiltration | ⚠️ | File tools refuse `~/.enchanter`; by default `allowed_paths` is the project CWD, not `$HOME`. If you explicitly add a parent of `~/.enchanter` to `allowed_paths`, a sandboxed shell can still read it. |
 
 Threat-model implication: **Landlock is a file-confinement boundary, not a
@@ -78,7 +79,10 @@ File tools (`read_file`, `write_file`, `edit_file`, `search_files`,
 `list_directory`) always enforce `allowed_paths` on every platform — they do
 not depend on Landlock. They reject `..` traversal, symlink escapes, and any
 path inside `~/.enchanter` / `ENCHANTER_HOME` (config, API keys, sessions,
-memories, knowledge, logs).
+memories, knowledge, logs). On Unix, reads/writes/edits/search reads open
+files component-by-component with `openat`/`O_NOFOLLOW` relative to the
+allowed root, closing the validation-to-open race; `list_directory` remains
+path-based metadata listing.
 
 ## Tool approval mode (human-in-the-loop)
 
@@ -188,11 +192,14 @@ provider disconnects mid-stream.
 
 ## Timeouts and process cleanup
 
-`exec_command` has a 30-second execution cap and kills the direct child on
-timeout; process-group cleanup for background grandchildren is not yet
-implemented. API requests have a 15s connect timeout, non-streaming calls a
-5-minute total deadline, and each streaming chunk a 120s cap; streaming
-response-header timeout and TCP egress restrictions are not yet implemented.
+`exec_command` has a 30-second execution cap, captures at most 64 KiB per
+output stream (draining excess so the child cannot block on a full pipe), and
+on Unix runs in its own process group that is killed on timeout and after the
+shell exits so background descendants do not linger. API requests have a 15s
+connect timeout, non-streaming calls a 5-minute total deadline, and each
+streaming chunk a 120s cap; streaming response-header timeout is not yet
+implemented. TCP egress restrictions depend on Landlock ABI V4+ (see table
+above).
 
 ## Token estimation
 

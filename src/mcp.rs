@@ -171,7 +171,12 @@ async fn connect_stdio(name: &str, config: &McpServerConfig) -> Result<McpTransp
     }
 
     let mut cmd = Command::new(command);
+    // Do not inherit the parent's environment (it holds API keys, tokens, and
+    // other secrets). Pass the safe base allowlist, then config-defined values
+    // which may override those base variables.
     cmd.args(&config.args)
+        .env_clear()
+        .envs(crate::sandbox::environment_for_sandbox(&[]))
         .envs(&env_vars)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

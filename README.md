@@ -450,15 +450,20 @@ overlay config/knowledge files produce warnings rather than aborting startup.
 ## Security sandbox
 
 On Linux, Enchanter confines `exec_command` (shell execution) using Landlock,
-a kernel-level LSM that restricts file access to an allowlist and denies
-connecting to pathname Unix-domain sockets. The sandboxed shell can only
-read/write within `allowed_paths` and read/execute system directories
-(`/usr`, `/bin`, `/lib`, etc.). Write access to system dirs is denied.
+a kernel-level LSM that restricts file access to an allowlist. The sandboxed
+shell can only read/write within `allowed_paths` and read/execute system
+directories (`/usr`, `/bin`, `/lib`, etc.); `/proc` is not readable. Write
+access to system dirs is denied.
 
-The sandbox requires Landlock ABI V9 (`ResolveUnix`) and full enforcement. On
-kernels without that ABI (or non-Linux systems), `exec_command` fails closed
-unless `security.allow_unsandboxed_exec` is set to `true`. TCP egress and
-abstract Unix sockets are not restricted by Landlock; see
+Enforcement is tiered by the kernel's Landlock ABI: V1+ gives filesystem
+confinement, V4+ denies TCP bind/connect, V6+ denies abstract Unix-socket
+connects and signals outside the sandbox, and V9+ denies connecting to
+pathname Unix-domain sockets. Kernels without Landlock (or non-Linux systems)
+fail closed for `exec_command` unless `security.allow_unsandboxed_exec` is set
+to `true`. The child environment is an allowlist (`PATH`, `HOME`, locale/
+terminal basics) plus any exact names in `security.sandbox_passthrough_env`;
+secret environment variables are not inherited. `exec_command` output is
+bounded, and timed-out commands have their whole process group killed. See
 [docs/security.md](docs/security.md).
 
 Configure it in `config.yaml`:
@@ -474,6 +479,8 @@ security:
   # can't enforce the sandbox, exec_command refuses to run. Set this true as
   # an escape hatch (use with care).
   allow_unsandboxed_exec: false
+  # Extra env vars allowed through the sandbox allowlist (exact names).
+  sandbox_passthrough_env: []
 ```
 
 On **macOS and Windows**, there is no Landlock support. If
