@@ -109,6 +109,8 @@ impl Session {
             .append(true)
             .open(&path)
             .with_context(|| format!("reopening session file {}", path.display()))?;
+        // Sessions contain conversation content — keep them owner-only.
+        crate::home::set_private_file_perms(&path);
 
         // Count existing message entries (excluding meta and title) for
         // accurate message_count.
@@ -146,18 +148,31 @@ impl Session {
     /// Start a new session, creating the JSONL file in the given directory.
     /// If `name` is provided, the session ID is `{name}_{uuid}`; otherwise it's a bare UUID.
     pub fn new_in_dir(model: &str, dir: &std::path::Path, name: Option<&str>) -> Result<Self> {
-        std::fs::create_dir_all(dir).context("creating sessions directory")?;
+        crate::home::ensure_private_dir(dir).context("creating sessions directory")?;
 
         let id = match name {
             Some(n) => format!("{}_{}", n, uuid::Uuid::new_v4()),
             None => uuid::Uuid::new_v4().to_string(),
         };
         let path = dir.join(format!("{}.jsonl", id));
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&path)
+                .with_context(|| format!("creating session file {}", path.display()))?
+        };
+        #[cfg(not(unix))]
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
             .with_context(|| format!("creating session file {}", path.display()))?;
+        // mode() only applies at creation — tighten a pre-existing file too.
+        crate::home::set_private_file_perms(&path);
 
         let mut session = Self {
             id,
@@ -696,5 +711,21 @@ mod tests {
         assert_eq!(found.title.as_deref(), Some("updated title"));
         // meta + 2 user/assistant + 2 title entries → message_count = 2
         assert_eq!(found.message_count, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_files_and_dir_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, sdir) = setup_test_sessions_dir();
+        let session = Session::new_in_dir("test-model-perms", &sdir, None).unwrap();
+        let dir_mode = std::fs::metadata(&sdir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "sessions directory should be private");
+        let file_mode = std::fs::metadata(session.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "session file should be owner-only");
     }
 }

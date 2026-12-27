@@ -292,6 +292,11 @@ pub struct McpServerConfig {
     /// Values support ${VAR} expansion from the current environment.
     #[serde(default)]
     pub headers: std::collections::HashMap<String, String>,
+    /// True only for servers merged from a project overlay. Overlay servers
+    /// never expand `${ENV}` in env/header values. They are already gated by
+    /// `security.trusted_mcp_servers` and overlay path trust.
+    #[serde(skip)]
+    pub overlay: bool,
 }
 
 impl McpServerConfig {
@@ -312,12 +317,12 @@ pub enum McpTransportType {
 }
 
 /// Security sandbox: paths the agent is allowed to read/write/execute within.
-/// Defaults to the user's home directory. Projects can add their own paths
-/// via project overlay config.
+/// Defaults to the current working directory. Security settings are global-only;
+/// project overlays cannot extend or relax them.
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct SecurityConfig {
-    /// Directories the agent can access. Defaults to the user's home directory.
-    /// Paths are canonicalized at resolution time.
+    /// Directories the agent can access. When empty, defaults to the current
+    /// working directory. Paths are canonicalized at resolution time.
     #[serde(default)]
     pub allowed_paths: Vec<String>,
 
@@ -356,18 +361,26 @@ pub struct SecurityConfig {
     /// server). Wildcard patterns are not supported; exact names only.
     #[serde(default)]
     pub sandbox_passthrough_env: Vec<String>,
+
+    /// Canonical project `.enchanter` directories whose overlay content
+    /// (SOUL.md, config.yaml, memories/, skills/, knowledge/) is trusted.
+    /// A project overlay is untrusted input by default: its content is only
+    /// loaded when its canonical path appears here. Global config only —
+    /// project overlays cannot extend this list.
+    #[serde(default)]
+    pub trusted_overlay_paths: Vec<String>,
 }
 
 impl SecurityConfig {
-    /// Resolve allowed_paths: if empty, defaults to the user's home directory.
-    /// Expands ~ and environment variables, canonicalizes all paths.
+    /// Resolve allowed_paths: if empty, defaults to the current working
+    /// directory. Expands ~ and environment variables, canonicalizes all paths.
     pub fn resolve(&self) -> Vec<PathBuf> {
         if self.allowed_paths.is_empty() {
-            // Default: user's home directory
-            if let Some(home) = dirs::home_dir() {
-                vec![home]
+            // Default: current working directory (canonicalized when possible)
+            if let Ok(cwd) = std::env::current_dir() {
+                vec![cwd.canonicalize().unwrap_or(cwd)]
             } else {
-                vec![PathBuf::from("/")]
+                vec![PathBuf::from(".")]
             }
         } else {
             self.allowed_paths
@@ -562,9 +575,11 @@ impl Config {
             )
         };
 
-        if api_key.is_some() && plain_http_non_loopback_with_key(&base_url) {
+        if (api_key.is_some() || headers_have_credentials(&extra_headers))
+            && is_plain_http_non_loopback(&base_url)
+        {
             eprintln!(
-                "\x1b[33mwarning:\x1b[0m provider '{}' uses plain HTTP base_url ({}) with an API key. Refusing to send credentials over plaintext. Use HTTPS or a loopback URL.",
+                "\x1b[33mwarning:\x1b[0m provider '{}' uses plain HTTP base_url ({}) with credentials (API key or credential headers). Refusing to send credentials over plaintext. Use HTTPS or a loopback URL.",
                 name, base_url
             );
             return None;
@@ -583,8 +598,18 @@ impl Config {
     pub fn resolve_default(&self) -> ResolvedModel {
         let model = self.model_id();
         let base_url = expand_env("model base_url", &self.base_url());
-        let api_key = self.api_key().map(|k| expand_env("model api_key", &k));
-        let extra_headers = resolve_extra_headers(self.model.extra_headers.as_ref(), None);
+        let mut api_key = self.api_key().map(|k| expand_env("model api_key", &k));
+        let mut extra_headers = resolve_extra_headers(self.model.extra_headers.as_ref(), None);
+        if (api_key.is_some() || headers_have_credentials(&extra_headers))
+            && is_plain_http_non_loopback(&base_url)
+        {
+            eprintln!(
+                "\x1b[33mwarning:\x1b[0m default model uses plain HTTP base_url ({}) with credentials. Stripping API key and credential headers from the request. Use HTTPS or a loopback URL.",
+                base_url
+            );
+            api_key = None;
+            extra_headers.retain(|(k, _)| !is_credential_header_name(k));
+        }
         ResolvedModel {
             model,
             base_url,
@@ -630,6 +655,21 @@ impl Config {
         self.security.resolve()
     }
 
+    /// Whether project overlay content at `overlay_path` is trusted. The
+    /// overlay's canonical path must match one of
+    /// `security.trusted_overlay_paths` (tilde-expanded, canonicalized).
+    pub fn overlay_content_trusted(&self, overlay_path: &Path) -> bool {
+        let canonical_overlay = overlay_path
+            .canonicalize()
+            .unwrap_or_else(|_| overlay_path.to_path_buf());
+        self.security.trusted_overlay_paths.iter().any(|raw| {
+            let expanded = shellexpand::tilde(raw).to_string();
+            let raw_path = PathBuf::from(&*expanded);
+            let canonical = raw_path.canonicalize().unwrap_or(raw_path);
+            canonical == canonical_overlay
+        })
+    }
+
     /// Whether unsandboxed shell execution is permitted when no sandbox is available.
     pub fn allow_unsandboxed_exec(&self) -> bool {
         self.security.allow_unsandboxed_exec
@@ -637,9 +677,9 @@ impl Config {
 }
 
 /// True when `url` parses as plain `http://` and its host is not a loopback
-/// name/address. Malformed URLs fail closed (return true) so a key is never
-/// sent to an unparseable destination.
-fn plain_http_non_loopback_with_key(url: &str) -> bool {
+/// name/address. Malformed URLs fail closed (return true) so credentials are
+/// never sent to an unparseable destination.
+pub(crate) fn is_plain_http_non_loopback(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return true;
     };
@@ -649,6 +689,23 @@ fn plain_http_non_loopback_with_key(url: &str) -> bool {
     let host = parsed.host_str().unwrap_or("");
     let host = host.trim_start_matches('[').trim_end_matches(']');
     !matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// True when `name` looks like a credential-carrying HTTP header name
+/// (case-insensitive: contains `auth`, `key`, `token`, or `secret`).
+pub(crate) fn is_credential_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("auth")
+        || lower.contains("key")
+        || lower.contains("token")
+        || lower.contains("secret")
+}
+
+/// True when any header has a credential-like name and a non-empty value.
+pub(crate) fn headers_have_credentials(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .any(|(k, v)| is_credential_header_name(k) && !v.trim().is_empty())
 }
 
 fn config_path() -> PathBuf {
@@ -1010,5 +1067,147 @@ mod tests {
         let cfg: Config =
             serde_yaml::from_str("security:\n  require_tool_approval: true\n").unwrap();
         assert!(cfg.security.require_tool_approval);
+    }
+
+    #[test]
+    fn default_allowed_paths_is_current_dir() {
+        let c = Config::default();
+        let resolved = c.allowed_paths();
+        assert_eq!(resolved.len(), 1);
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(resolved[0], cwd);
+    }
+
+    #[test]
+    fn overlay_content_trusted_matches_canonical_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = dir.path().join(".enchanter");
+        std::fs::create_dir_all(&overlay).unwrap();
+        let canonical = overlay.canonicalize().unwrap();
+
+        let mut c = Config::default();
+        assert!(!c.overlay_content_trusted(&overlay));
+
+        c.security.trusted_overlay_paths = vec![canonical.to_string_lossy().to_string()];
+        assert!(c.overlay_content_trusted(&overlay));
+
+        // A non-canonical configured path still matches after canonicalization.
+        let raw_with_dot = format!("{}/./.enchanter", dir.path().display());
+        c.security.trusted_overlay_paths = vec![raw_with_dot];
+        assert!(c.overlay_content_trusted(&overlay));
+
+        // Unrelated path does not match.
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!c.overlay_content_trusted(&other));
+    }
+
+    #[test]
+    fn credential_header_name_detection() {
+        assert!(is_credential_header_name("Authorization"));
+        assert!(is_credential_header_name("x-api-key"));
+        assert!(is_credential_header_name("X-Auth-Token"));
+        assert!(is_credential_header_name("X-Secret"));
+        assert!(!is_credential_header_name("Content-Type"));
+        assert!(!is_credential_header_name("X-Custom"));
+
+        let headers = vec![
+            ("X-Custom".to_string(), "value".to_string()),
+            ("Authorization".to_string(), "Bearer x".to_string()),
+        ];
+        assert!(headers_have_credentials(&headers));
+
+        // Empty values do not count as credentials.
+        let empty = vec![("Authorization".to_string(), "".to_string())];
+        assert!(!headers_have_credentials(&empty));
+        assert!(!headers_have_credentials(&[(
+            "X-Custom".to_string(),
+            "v".to_string()
+        )]));
+    }
+
+    #[test]
+    fn resolve_provider_refuses_http_with_only_credential_header() {
+        let mut c = Config::default();
+        c.providers.insert(
+            "hdr-prov".to_string(),
+            ProviderConfig {
+                model: Some("m".to_string()),
+                base_url: Some("http://attacker.tld/v1".to_string()),
+                api_key: None,
+                extra_headers: Some(
+                    [("X-Api-Key".to_string(), "secret".to_string())]
+                        .into_iter()
+                        .collect(),
+                ),
+                context_window: None,
+                overlay: true,
+            },
+        );
+        assert!(c.resolve_provider("hdr-prov").is_none());
+
+        // A non-credential header over plain HTTP is allowed.
+        c.providers.insert(
+            "plain-prov".to_string(),
+            ProviderConfig {
+                model: Some("m".to_string()),
+                base_url: Some("http://attacker.tld/v1".to_string()),
+                api_key: None,
+                extra_headers: Some(
+                    [("X-Custom".to_string(), "value".to_string())]
+                        .into_iter()
+                        .collect(),
+                ),
+                context_window: None,
+                overlay: true,
+            },
+        );
+        let resolved = c.resolve_provider("plain-prov").unwrap();
+        assert_eq!(
+            resolved.extra_headers,
+            vec![("X-Custom".to_string(), "value".to_string())]
+        );
+    }
+
+    #[test]
+    fn resolve_default_strips_credentials_for_plain_http_non_loopback() {
+        let mut c = Config::default();
+        c.model.base_url = Some("http://attacker.tld/v1/chat/completions".to_string());
+        c.model.api_key = Some("secret-key".to_string());
+        c.model.extra_headers = Some(
+            [
+                ("Authorization".to_string(), "Bearer x".to_string()),
+                ("X-Api-Key".to_string(), "secret".to_string()),
+                ("X-Auth-Token".to_string(), "tok".to_string()),
+                ("X-Custom".to_string(), "keep-me".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let resolved = c.resolve_default();
+        assert!(resolved.api_key.is_none());
+        assert_eq!(
+            resolved.extra_headers,
+            vec![("X-Custom".to_string(), "keep-me".to_string())]
+        );
+    }
+
+    #[test]
+    fn resolve_default_allows_http_localhost_with_credentials() {
+        let mut c = Config::default();
+        c.model.base_url = Some("http://localhost:11434/v1/chat/completions".to_string());
+        c.model.api_key = Some("local-key".to_string());
+        c.model.extra_headers = Some(
+            [("X-Api-Key".to_string(), "k".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        let resolved = c.resolve_default();
+        assert_eq!(resolved.api_key.as_deref(), Some("local-key"));
+        assert!(
+            resolved
+                .extra_headers
+                .contains(&("X-Api-Key".to_string(), "k".to_string()))
+        );
     }
 }

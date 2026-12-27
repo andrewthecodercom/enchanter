@@ -26,7 +26,7 @@
 //! both systems expose for user-facing memory management.
 
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::api::{LlmClient, Message};
 use crate::config::MemoryConfig;
@@ -37,6 +37,89 @@ const ENTRY_DELIMITER: &str = "\n§\n";
 
 /// Character budget for the text handed to the summarizer LLM in one call.
 const SUMMARIZE_INPUT_CHAR_CAP: usize = 12_000;
+
+/// Maximum size (bytes) of an overlay MEMORY.md/USER.md accepted for reading.
+const OVERLAY_MEMORY_FILE_MAX: u64 = 1024 * 1024;
+
+/// Private file mode for memory files (owner read/write only).
+#[cfg(unix)]
+const PRIVATE_FILE_MODE: u32 = 0o600;
+/// Private directory mode for the memories directory.
+#[cfg(unix)]
+const PRIVATE_DIR_MODE: u32 = 0o700;
+
+/// Create `dir` (and parents) and tighten its permissions to 0o700 on Unix.
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).context("creating memories directory")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(PRIVATE_DIR_MODE));
+    }
+    Ok(())
+}
+
+/// Write `content` to `path`, restricting the file to 0o600 on Unix (also
+/// fixing pre-existing permissions).
+fn write_private_file(path: &Path, content: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(PRIVATE_FILE_MODE)
+            .open(path)
+            .with_context(|| format!("writing {}", path.display()))?;
+        // Pre-existing files keep their old mode on open; set it explicitly.
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(PRIVATE_FILE_MODE));
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))
+    }
+}
+
+/// Read a project overlay MEMORY.md/USER.md only when it is a regular,
+/// non-symlink file within the size cap. Warns and returns None otherwise.
+fn read_overlay_memory_file(path: &Path) -> Option<String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return None,
+    };
+    if !meta.file_type().is_file() {
+        eprintln!(
+            "warning: skipping project overlay file {} (not a regular file)",
+            path.display()
+        );
+        return None;
+    }
+    if meta.len() > OVERLAY_MEMORY_FILE_MAX {
+        eprintln!(
+            "warning: skipping project overlay file {} ({} bytes exceeds {} byte limit)",
+            path.display(),
+            meta.len(),
+            OVERLAY_MEMORY_FILE_MAX
+        );
+        return None;
+    }
+    match std::fs::read_to_string(path) {
+        Ok(content) => Some(content),
+        Err(e) => {
+            eprintln!(
+                "warning: skipping project overlay file {}: {}",
+                path.display(),
+                e
+            );
+            None
+        }
+    }
+}
 
 /// How many of the leading `entries` fit within `budget` characters when
 /// joined with the "\n---\n" separator (5 chars per join). Returns a count in
@@ -213,24 +296,24 @@ impl MemoryStore {
     #[allow(dead_code)]
     fn save_memory(&self) -> Result<()> {
         let mem_dir = memory_dir();
-        std::fs::create_dir_all(&mem_dir).context("creating memories directory")?;
+        ensure_private_dir(&mem_dir)?;
         let content = Self::serialize_entries(&self.memory_entries);
-        std::fs::write(mem_dir.join("MEMORY.md"), content).context("writing MEMORY.md")
+        write_private_file(&mem_dir.join("MEMORY.md"), &content).context("writing MEMORY.md")
     }
 
     #[allow(dead_code)]
     fn save_user(&self) -> Result<()> {
         let mem_dir = memory_dir();
-        std::fs::create_dir_all(&mem_dir).context("creating memories directory")?;
+        ensure_private_dir(&mem_dir)?;
         let content = Self::serialize_entries(&self.user_entries);
-        std::fs::write(mem_dir.join("USER.md"), content).context("writing USER.md")
+        write_private_file(&mem_dir.join("USER.md"), &content).context("writing USER.md")
     }
 
     fn save_summary(&self) -> Result<()> {
         let mem_dir = memory_dir();
-        std::fs::create_dir_all(&mem_dir).context("creating memories directory")?;
+        ensure_private_dir(&mem_dir)?;
         if let Some(summary) = &self.summary {
-            std::fs::write(mem_dir.join("SUMMARY.md"), summary).context("writing SUMMARY.md")
+            write_private_file(&mem_dir.join("SUMMARY.md"), summary).context("writing SUMMARY.md")
         } else {
             // Remove SUMMARY.md if summary is None
             let path = mem_dir.join("SUMMARY.md");
@@ -248,17 +331,13 @@ impl MemoryStore {
     /// store never persist them.
     pub fn merge_from_dir(&mut self, dir: &std::path::Path) -> Result<()> {
         let memory_path = dir.join("MEMORY.md");
-        if memory_path.exists() {
-            let content = std::fs::read_to_string(&memory_path)
-                .with_context(|| format!("reading project {}", memory_path.display()))?;
+        if let Some(content) = read_overlay_memory_file(&memory_path) {
             let entries = Self::parse_entries(&content);
             self.overlay_memory_entries.extend(entries);
         }
 
         let user_path = dir.join("USER.md");
-        if user_path.exists() {
-            let content = std::fs::read_to_string(&user_path)
-                .with_context(|| format!("reading project {}", user_path.display()))?;
+        if let Some(content) = read_overlay_memory_file(&user_path) {
             let entries = Self::parse_entries(&content);
             self.overlay_user_entries.extend(entries);
         }
@@ -609,6 +688,64 @@ mod tests {
         // total is 10, under max_entries — manage should be a no-op
         // (but manage is async and needs a client, just test the logic indirectly)
         assert_eq!(store.memory_entries.len(), 10);
-        let _ = &config; // verify it compiles
+        let _ = &config; // verify this compiles
+    }
+
+    #[test]
+    fn merge_from_dir_skips_symlink_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = dir.path().join("overlay");
+        std::fs::create_dir_all(&overlay).unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.md");
+            std::fs::write(&outside, "secret entry").unwrap();
+            std::os::unix::fs::symlink(&outside, overlay.join("MEMORY.md")).unwrap();
+
+            let mut store = MemoryStore::default();
+            store.merge_from_dir(&overlay).unwrap();
+            assert!(store.overlay_memory_entries.is_empty());
+        }
+
+        // Oversized file is skipped.
+        let big = dir.path().join("big");
+        std::fs::create_dir_all(&big).unwrap();
+        std::fs::write(big.join("MEMORY.md"), "x".repeat(1024 * 1024 + 1)).unwrap();
+        let mut store = MemoryStore::default();
+        store.merge_from_dir(&big).unwrap();
+        assert!(store.overlay_memory_entries.is_empty());
+
+        // Regular files merge normally.
+        let regular = dir.path().join("regular");
+        std::fs::create_dir_all(&regular).unwrap();
+        std::fs::write(regular.join("MEMORY.md"), "m1\n§\nm2").unwrap();
+        std::fs::write(regular.join("USER.md"), "u1").unwrap();
+        let mut store = MemoryStore::default();
+        store.merge_from_dir(&regular).unwrap();
+        assert_eq!(store.overlay_memory_entries, vec!["m1", "m2"]);
+        assert_eq!(store.overlay_user_entries, vec!["u1"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_file_and_dir_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("MEMORY.md");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_file(&path, "new").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let sub = dir.path().join("memories");
+        ensure_private_dir(&sub).unwrap();
+        assert_eq!(
+            std::fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 }

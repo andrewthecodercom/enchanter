@@ -14,6 +14,59 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 
+/// Maximum size (bytes) of a single project overlay file accepted for reading
+/// (SOUL.md, config.yaml, memory/knowledge files).
+const OVERLAY_FILE_MAX: u64 = 1024 * 1024;
+
+/// True when `path` is a real directory, not a symlink.
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+/// True when `path` is a regular file and not a symlink.
+fn is_regular_file_no_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+/// Validate that `path` is a regular, non-symlink file within `max_bytes`.
+fn check_overlay_file(path: &Path, max_bytes: u64) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("reading metadata for {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!(
+            "{} is not a regular file (symlinks are not allowed)",
+            path.display()
+        );
+    }
+    if meta.len() > max_bytes {
+        anyhow::bail!(
+            "{} is {} bytes, exceeding the {} byte limit",
+            path.display(),
+            meta.len(),
+            max_bytes
+        );
+    }
+    Ok(())
+}
+
+/// Read a project overlay file, refusing non-regular/symlink entries and files
+/// larger than `max_bytes`.
+fn read_overlay_file(path: &Path, max_bytes: u64) -> Result<String> {
+    check_overlay_file(path, max_bytes)?;
+    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+}
+
+fn warn_untrusted_overlay(path: &Path) {
+    eprintln!(
+        "\x1b[33mwarning:\x1b[0m project overlay at {} is not trusted; skipping project content. Add its canonical path to security.trusted_overlay_paths in ~/.enchanter/config.yaml to enable it.",
+        path.display()
+    );
+}
+
 /// Discovered project overlay: path to `.enchanter/` and what it provides.
 #[derive(Debug, Clone)]
 pub struct Overlay {
@@ -53,7 +106,7 @@ fn discover_overlay_excluding(start_dir: &Path, global_home: &Path) -> Option<Pa
 
     loop {
         let candidate = current.join(".enchanter");
-        if candidate.is_dir() {
+        if is_real_dir(&candidate) {
             let candidate_canon = candidate.canonicalize().ok();
             let is_global_home = match (&global_canon, &candidate_canon) {
                 (Some(g), Some(c)) => g == c,
@@ -82,11 +135,11 @@ fn discover_overlay_excluding(start_dir: &Path, global_home: &Path) -> Option<Pa
 pub fn analyze_overlay(path: &Path) -> Overlay {
     Overlay {
         path: path.to_path_buf(),
-        has_soul: path.join("SOUL.md").exists(),
-        has_config: path.join("config.yaml").exists(),
-        has_memories: path.join("memories").is_dir(),
-        has_skills: path.join("skills").is_dir(),
-        has_knowledge: path.join("knowledge").is_dir(),
+        has_soul: is_regular_file_no_symlink(&path.join("SOUL.md")),
+        has_config: is_regular_file_no_symlink(&path.join("config.yaml")),
+        has_memories: is_real_dir(&path.join("memories")),
+        has_skills: is_real_dir(&path.join("skills")),
+        has_knowledge: is_real_dir(&path.join("knowledge")),
     }
 }
 
@@ -127,7 +180,9 @@ pub fn merge_configs(global: &Config, project: &Config) -> Config {
             continue;
         }
         if trusted.iter().any(|t| t == key) {
-            merged.mcp.servers.insert(key.clone(), value.clone());
+            let mut server = value.clone();
+            server.overlay = true;
+            merged.mcp.servers.insert(key.clone(), server);
         } else {
             eprintln!(
                 "\x1b[33mwarning:\x1b[0m project overlay defines MCP server `{}` which is not in global security.trusted_mcp_servers — it will NOT be started. Add it to security.trusted_mcp_servers in ~/.enchanter/config.yaml to enable it.",
@@ -146,25 +201,54 @@ pub fn load_config(overlay: Option<&Overlay>) -> Result<Config> {
     if let Some(ov) = overlay
         && ov.has_config
     {
+        if !global_config.overlay_content_trusted(&ov.path) {
+            warn_untrusted_overlay(&ov.path);
+            return Ok(global_config);
+        }
         let path = ov.path.join("config.yaml");
-        let project_config = Config::load_from(&path)?;
-        return Ok(merge_configs(&global_config, &project_config));
+        if let Err(e) = check_overlay_file(&path, OVERLAY_FILE_MAX) {
+            eprintln!(
+                "\x1b[33mwarning:\x1b[0m skipping project overlay config.yaml: {}",
+                e
+            );
+            return Ok(global_config);
+        }
+        match Config::load_from(&path) {
+            Ok(project_config) => return Ok(merge_configs(&global_config, &project_config)),
+            Err(e) => {
+                eprintln!(
+                    "\x1b[33mwarning:\x1b[0m skipping project overlay config.yaml: {}",
+                    e
+                );
+                return Ok(global_config);
+            }
+        }
     }
 
     Ok(global_config)
 }
 
 /// Load SOUL: global always, project appended as additional context.
-pub fn load_soul(overlay: Option<&Overlay>) -> Result<crate::soul::Soul> {
+pub fn load_soul(overlay: Option<&Overlay>, config: &Config) -> Result<crate::soul::Soul> {
     let mut soul = crate::soul::Soul::load_or_fallback()?;
 
     if let Some(ov) = overlay
         && ov.has_soul
     {
-        let project_soul_path = ov.path.join("SOUL.md");
-        if let Ok(content) = std::fs::read_to_string(&project_soul_path) {
-            soul.content.push_str("\n\n");
-            soul.content.push_str(&content);
+        if !config.overlay_content_trusted(&ov.path) {
+            warn_untrusted_overlay(&ov.path);
+        } else {
+            let project_soul_path = ov.path.join("SOUL.md");
+            match read_overlay_file(&project_soul_path, OVERLAY_FILE_MAX) {
+                Ok(content) => {
+                    soul.content.push_str("\n\n");
+                    soul.content.push_str(&content);
+                }
+                Err(e) => eprintln!(
+                    "\x1b[33mwarning:\x1b[0m skipping project overlay SOUL.md: {}",
+                    e
+                ),
+            }
         }
     }
 
@@ -172,14 +256,26 @@ pub fn load_soul(overlay: Option<&Overlay>) -> Result<crate::soul::Soul> {
 }
 
 /// Load memories: global always, project merged in as additional entries.
-pub fn load_memories(overlay: Option<&Overlay>) -> Result<crate::memory::MemoryStore> {
+pub fn load_memories(
+    overlay: Option<&Overlay>,
+    config: &Config,
+) -> Result<crate::memory::MemoryStore> {
     let mut memory = crate::memory::MemoryStore::load()?;
 
     if let Some(ov) = overlay
         && ov.has_memories
     {
-        let project_mem_dir = ov.path.join("memories");
-        memory.merge_from_dir(&project_mem_dir)?;
+        if !config.overlay_content_trusted(&ov.path) {
+            warn_untrusted_overlay(&ov.path);
+        } else {
+            let project_mem_dir = ov.path.join("memories");
+            if let Err(e) = memory.merge_from_dir(&project_mem_dir) {
+                eprintln!(
+                    "\x1b[33mwarning:\x1b[0m skipping project overlay memories: {}",
+                    e
+                );
+            }
+        }
     }
 
     Ok(memory)
@@ -187,28 +283,52 @@ pub fn load_memories(overlay: Option<&Overlay>) -> Result<crate::memory::MemoryS
 
 /// Load knowledge store: global always, project entries overlay on top.
 /// Project entries override global entries with the same key.
-pub fn load_knowledge(overlay: Option<&Overlay>) -> Result<crate::kstore::KnowledgeStore> {
+pub fn load_knowledge(
+    overlay: Option<&Overlay>,
+    config: &Config,
+) -> Result<crate::kstore::KnowledgeStore> {
     let mut kstore = crate::kstore::KnowledgeStore::load()?;
 
     if let Some(ov) = overlay
         && ov.has_knowledge
     {
-        let project_knowledge_dir = ov.path.join("knowledge");
-        kstore.merge_from_dir(&project_knowledge_dir)?;
+        if !config.overlay_content_trusted(&ov.path) {
+            warn_untrusted_overlay(&ov.path);
+        } else {
+            let project_knowledge_dir = ov.path.join("knowledge");
+            if let Err(e) = kstore.merge_from_dir(&project_knowledge_dir) {
+                eprintln!(
+                    "\x1b[33mwarning:\x1b[0m skipping project overlay knowledge: {}",
+                    e
+                );
+            }
+        }
     }
 
     Ok(kstore)
 }
 
 /// Discover skills: global always, project added to the index.
-pub fn discover_skills(overlay: Option<&Overlay>) -> Result<crate::skills::SkillsIndex> {
+pub fn discover_skills(
+    overlay: Option<&Overlay>,
+    config: &Config,
+) -> Result<crate::skills::SkillsIndex> {
     let mut skills = crate::skills::SkillsIndex::discover()?;
 
     if let Some(ov) = overlay
         && ov.has_skills
     {
-        let project_skills_dir = ov.path.join("skills");
-        skills.merge_from_dir(&project_skills_dir)?;
+        if !config.overlay_content_trusted(&ov.path) {
+            warn_untrusted_overlay(&ov.path);
+        } else {
+            let project_skills_dir = ov.path.join("skills");
+            if let Err(e) = skills.merge_from_dir(&project_skills_dir) {
+                eprintln!(
+                    "\x1b[33mwarning:\x1b[0m skipping project overlay skills: {}",
+                    e
+                );
+            }
+        }
     }
 
     Ok(skills)
@@ -238,6 +358,9 @@ pub fn init_project_overlay(dir: &Path) -> Result<PathBuf> {
         # Project config is additive: it only adds new providers, and MCP\n\
         # servers that the global config explicitly trusts (see global\n\
         # security.trusted_mcp_servers). Global always wins.\n\
+        # Note: this overlay's content (config, SOUL.md, memories, skills,\n\
+        # knowledge) only loads when its canonical path is listed in global\n\
+        # security.trusted_overlay_paths.\n\
         # providers:\n\
         #   my-project-provider:  # must be in global security.trusted_providers\n\
         #     model: gpt-4.1-mini\n\
@@ -489,7 +612,15 @@ mod tests {
             env: std::collections::HashMap::new(),
             url: None,
             headers: std::collections::HashMap::new(),
+            overlay: false,
         }
+    }
+
+    fn trusted_config_for(path: &Path) -> Config {
+        let mut config = Config::default();
+        config.security.trusted_overlay_paths =
+            vec![path.canonicalize().unwrap().to_string_lossy().to_string()];
+        config
     }
 
     #[test]
@@ -519,9 +650,14 @@ mod tests {
             .insert("good-server".to_string(), mcp_server("npx"));
 
         let merged = merge_configs(&global, &project);
+        let server = merged
+            .mcp
+            .servers
+            .get("good-server")
+            .expect("trusted project MCP server must be merged");
         assert!(
-            merged.mcp.servers.contains_key("good-server"),
-            "trusted project MCP server must be merged"
+            server.overlay,
+            "merged project MCP server must be marked overlay"
         );
     }
 
@@ -574,7 +710,7 @@ mod tests {
     #[test]
     fn test_load_knowledge_without_overlay() {
         // Should load global store without error when no overlay
-        let result = load_knowledge(None);
+        let result = load_knowledge(None, &Config::default());
         assert!(result.is_ok());
     }
 
@@ -606,9 +742,140 @@ mod tests {
             has_knowledge: true,
         };
 
-        let merged = load_knowledge(Some(&overlay)).unwrap();
+        let config = trusted_config_for(&enchanter_dir);
+        let merged = load_knowledge(Some(&overlay), &config).unwrap();
         let entry = merged.get("project.test_key").unwrap();
         assert_eq!(entry.value, "project_value");
+    }
+
+    #[test]
+    fn test_load_knowledge_untrusted_overlay_is_skipped() {
+        use crate::kstore::{Category, KnowledgeStore, Source};
+
+        let dir = tempfile::tempdir().unwrap();
+        let enchanter_dir = dir.path().join(".enchanter");
+        std::fs::create_dir_all(enchanter_dir.join("knowledge")).unwrap();
+
+        let mut project_store = KnowledgeStore::default();
+        project_store.store(
+            "project.secret_key",
+            "untrusted_value",
+            Category::Project,
+            Source::Told,
+        );
+        let json = serde_json::to_string_pretty(&project_store).unwrap();
+        std::fs::write(enchanter_dir.join("knowledge").join("kstore.json"), json).unwrap();
+
+        let overlay = Overlay {
+            path: enchanter_dir.clone(),
+            has_soul: false,
+            has_config: false,
+            has_memories: false,
+            has_skills: false,
+            has_knowledge: true,
+        };
+
+        let merged = load_knowledge(Some(&overlay), &Config::default()).unwrap();
+        assert!(merged.get("project.secret_key").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_load_soul_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let enchanter_dir = dir.path().join(".enchanter");
+        std::fs::create_dir_all(&enchanter_dir).unwrap();
+        let outside = dir.path().join("outside.md");
+        std::fs::write(&outside, "OUTSIDE_SECRET_BODY").unwrap();
+        std::os::unix::fs::symlink(&outside, enchanter_dir.join("SOUL.md")).unwrap();
+
+        // A symlinked SOUL.md is not even reported as present.
+        let overlay = analyze_overlay(&enchanter_dir);
+        assert!(!overlay.has_soul);
+
+        // Even if an Overlay claims has_soul, the loader refuses the symlink.
+        let overlay = Overlay {
+            path: enchanter_dir.clone(),
+            has_soul: true,
+            has_config: false,
+            has_memories: false,
+            has_skills: false,
+            has_knowledge: false,
+        };
+        let config = trusted_config_for(&enchanter_dir);
+        let soul = load_soul(Some(&overlay), &config).unwrap();
+        assert!(!soul.content.contains("OUTSIDE_SECRET_BODY"));
+    }
+
+    #[test]
+    fn test_load_soul_trusted_appends_project_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let enchanter_dir = dir.path().join(".enchanter");
+        std::fs::create_dir_all(&enchanter_dir).unwrap();
+        std::fs::write(enchanter_dir.join("SOUL.md"), "PROJECT_SOUL_MARKER").unwrap();
+
+        let overlay = Overlay {
+            path: enchanter_dir.clone(),
+            has_soul: true,
+            has_config: false,
+            has_memories: false,
+            has_skills: false,
+            has_knowledge: false,
+        };
+
+        // Untrusted: project content skipped.
+        let untrusted = load_soul(Some(&overlay), &Config::default()).unwrap();
+        assert!(!untrusted.content.contains("PROJECT_SOUL_MARKER"));
+
+        // Trusted: project content appended.
+        let config = trusted_config_for(&enchanter_dir);
+        let trusted = load_soul(Some(&overlay), &config).unwrap();
+        assert!(trusted.content.contains("PROJECT_SOUL_MARKER"));
+    }
+
+    #[test]
+    fn discover_overlay_rejects_symlinked_enchanter_dir() {
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join("real-enchanter");
+            std::fs::create_dir_all(&real).unwrap();
+            let project = dir.path().join("project");
+            std::fs::create_dir_all(&project).unwrap();
+            std::os::unix::fs::symlink(&real, project.join(".enchanter")).unwrap();
+
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            assert!(discover_overlay_excluding(&project, &home).is_none());
+        }
+    }
+
+    #[test]
+    fn analyze_overlay_ignores_symlinked_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let enchanter_dir = dir.path().join(".enchanter");
+        std::fs::create_dir_all(&enchanter_dir).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, enchanter_dir.join("memories")).unwrap();
+            let f = dir.path().join("config.yaml");
+            std::fs::write(&f, "model: {}\n").unwrap();
+            std::os::unix::fs::symlink(&f, enchanter_dir.join("config.yaml")).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &outside;
+        }
+
+        let overlay = analyze_overlay(&enchanter_dir);
+        #[cfg(unix)]
+        {
+            assert!(!overlay.has_memories);
+            assert!(!overlay.has_config);
+        }
     }
 
     #[test]

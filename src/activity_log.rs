@@ -22,6 +22,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::home;
+use crate::prompt::inspect::redact_secrets;
 
 /// Maximum log file size before rotation (5 MB).
 const MAX_LOG_SIZE: u64 = 5 * 1024 * 1024;
@@ -126,7 +127,7 @@ static LOGGER: std::sync::OnceLock<Mutex<ActivityLogger>> = std::sync::OnceLock:
 pub fn logger() -> &'static Mutex<ActivityLogger> {
     LOGGER.get_or_init(|| {
         let log_dir = home::enchanter_home().join("logs");
-        std::fs::create_dir_all(&log_dir).ok();
+        home::ensure_private_dir(&log_dir).ok();
         let log_path = log_dir.join("activity.jsonl");
         match ActivityLogger::open(&log_path) {
             Ok(l) => Mutex::new(l),
@@ -186,7 +187,7 @@ impl ApiCallGuard {
         log(ActivityEvent::ApiCallError {
             model: self.model,
             duration_ms: self.start.elapsed().as_millis() as u64,
-            error,
+            error: redact_secrets(&error),
         });
     }
 }
@@ -200,10 +201,10 @@ pub struct ToolCallGuard {
 
 impl ToolCallGuard {
     pub fn new(name: String, arguments: &str, turn: u32) -> Self {
-        let truncated_args = truncate_str(arguments, MAX_ARGS_LEN);
+        let sanitized_args = sanitize_field(arguments, MAX_ARGS_LEN);
         log(ActivityEvent::ToolCallStart {
             name: name.clone(),
-            arguments: truncated_args,
+            arguments: sanitized_args,
             turn,
         });
         Self {
@@ -214,11 +215,11 @@ impl ToolCallGuard {
     }
 
     pub fn end(self, result: &str, exit_code: Option<i32>) {
-        let truncated = truncate_str(result, MAX_RESULT_LEN);
+        let sanitized = sanitize_field(result, MAX_RESULT_LEN);
         log(ActivityEvent::ToolCallEnd {
             name: self.name,
             duration_ms: self.start.elapsed().as_millis() as u64,
-            result: truncated,
+            result: sanitized,
             exit_code,
         });
     }
@@ -228,7 +229,7 @@ impl ToolCallGuard {
         log(ActivityEvent::ToolCallError {
             name: self.name,
             duration_ms: self.start.elapsed().as_millis() as u64,
-            error,
+            error: sanitize_field(&error, MAX_RESULT_LEN),
         });
     }
 }
@@ -252,10 +253,22 @@ impl ActivityLogger {
             let _ = std::fs::rename(path, &rotated);
         }
 
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(path)?
+        };
+        #[cfg(not(unix))]
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)?;
+        // The activity log records tool args/results — keep it owner-only.
+        home::set_private_file_perms(path);
 
         Ok(Self {
             writer: Some(std::io::BufWriter::new(file)),
@@ -294,6 +307,13 @@ fn truncate_str(s: &str, max: usize) -> String {
     }
 }
 
+/// Redact secrets first, then truncate (char-boundary safe). Used for all
+/// tool arguments/results/errors written to the activity log.
+fn sanitize_field(s: &str, max: usize) -> String {
+    let redacted = redact_secrets(s);
+    truncate_str(&redacted, max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +350,38 @@ mod tests {
         let truncated = truncate_str(s, 7);
         assert!(truncated.len() <= 50); // accounts for suffix
         assert!(truncated.contains("truncated"));
+    }
+
+    #[test]
+    fn sanitize_field_redacts_secrets_before_truncating() {
+        let secret = "sk-1234567890abcdef1234567890";
+        let args = format!("{{\"command\":\"curl -H 'Authorization: Bearer {secret}'\"}}");
+        let sanitized = sanitize_field(&args, MAX_ARGS_LEN);
+        assert!(!sanitized.contains(secret), "secret leaked: {sanitized}");
+
+        let result = format!("api_key: {secret}");
+        let sanitized = sanitize_field(&result, MAX_RESULT_LEN);
+        assert!(!sanitized.contains(secret), "secret leaked: {sanitized}");
+
+        let error = format!("request failed with token {secret}");
+        let sanitized = sanitize_field(&error, MAX_RESULT_LEN);
+        assert!(!sanitized.contains(secret), "secret leaked: {sanitized}");
+
+        // Truncation after redaction stays UTF-8 safe on multi-byte input.
+        let long = format!("héllo {}", "wörld ".repeat(200));
+        let truncated = sanitize_field(&long, 20);
+        assert!(truncated.contains("truncated"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn activity_log_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.jsonl");
+        let _logger = ActivityLogger::open(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

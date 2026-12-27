@@ -6,12 +6,13 @@ files you ask it to read) to a third-party LLM provider. This page documents
 what is protected, what is not, and how to make the system safer — the
 threat model that governs the codebase.
 
-**TL;DR:** Enchanter is a *local* agent with *no remote attack surface* by
-default. Every API endpoint binds to loopback (`127.0.0.1`), the daemon
-socket is `0600`, and the shell sandbox (Landlock) is Linux-only and
-fail-closed. The biggest realistic risks are prompt-injection from untrusted
-content and unconfined shell execution on non-Linux platforms — both are
-documented below with mitigations.
+**TL;DR:** Enchanter is a *local* agent. Every API endpoint binds to loopback
+(`127.0.0.1`) by default; binding a non-loopback host requires a web auth
+token. The daemon socket and local state files are `0600`/`0700`. The shell
+sandbox (Landlock) is Linux-only and fail-closed. The biggest realistic risks
+are prompt-injection from untrusted content, untrusted project overlays, and
+unconfined shell execution on non-Linux platforms — all documented below with
+mitigations.
 
 ---
 
@@ -45,11 +46,13 @@ it). The sandbox restricts:
 
 | Capability | Enforced? | Notes |
 |---|---|---|
-| File reads | ✅ | Only `security.allowed_paths` (default `~`) plus system dirs (`/usr`, `/bin`, `/lib` …) |
+| File reads | ✅ | Only `security.allowed_paths` (default: current working directory) plus system dirs (`/usr`, `/bin`, `/lib` …) |
 | File writes | ✅ | Only `security.allowed_paths`, **not** system dirs |
-| Network egress | ❌ | Landlock is filesystem-only; a sandboxed `curl` succeeds. Env-var stripping prevents API-key exfiltration via env; file exfiltration is limited to allowed paths. |
-| Process / syscall surface | ❌ | Landlock does not restrict forks, exec of allowed binaries, or syscalls. A malicious prompt could still burn CPU, spawn processes, or talk to the network. |
-| Key exfiltration | ⚠️ | The sandbox strips the environment before exec (no inherited API keys). Keys stored in `~/.enchanter/config.yaml` are *not* readable by a sandboxed shell unless inside `allowed_paths` (they usually are, since `~` is the default). |
+| Pathname Unix sockets | ✅ | Requires Landlock ABI V9 (`ResolveUnix`); sockets inside allowed/scratch paths are denied too |
+| Network egress / abstract sockets / signals | ❌ | Landlock filesystem rules do not stop TCP egress, abstract Unix sockets, or same-user signals |
+| Process / syscall surface | ❌ | Landlock does not restrict forks, exec of allowed binaries, or syscalls. A malicious prompt could still burn CPU or spawn processes. |
+| Environment scrubbing | ⚠️ | Child env scrubbing is a substring denylist, not complete; `/proc` is readable inside the sandbox, and MCP stdio servers inherit the full parent environment. |
+| Key exfiltration | ⚠️ | File tools refuse `~/.enchanter`; by default `allowed_paths` is the project CWD, not `$HOME`. If you explicitly add a parent of `~/.enchanter` to `allowed_paths`, a sandboxed shell can still read it. |
 
 Threat-model implication: **Landlock is a file-confinement boundary, not a
 full sandbox.** Treat output from a sandboxed shell as *not fully isolated*
@@ -73,7 +76,9 @@ The agent logs a loud warning once per process when it runs unsandboxed.
 
 File tools (`read_file`, `write_file`, `edit_file`, `search_files`,
 `list_directory`) always enforce `allowed_paths` on every platform — they do
-not depend on Landlock.
+not depend on Landlock. They reject `..` traversal, symlink escapes, and any
+path inside `~/.enchanter` / `ENCHANTER_HOME` (config, API keys, sessions,
+memories, knowledge, logs).
 
 ## Tool approval mode (human-in-the-loop)
 
@@ -102,7 +107,7 @@ Default is `false` — added in 0.8.0.
 `enchanter serve` binds `127.0.0.1` by default. With no token configured,
 **any local process can drive the agent** (read sessions, chat, run tools).
 On a single-user machine this is usually acceptable; on shared machines set
-a token:
+a token (required automatically for non-loopback binds):
 
 ```bash
 enchanter serve --token "$(openssl rand -hex 32)"
@@ -112,22 +117,31 @@ enchanter serve --token "$(openssl rand -hex 32)"
 ```
 
 With a token set, every `/api/*` route requires `Authorization: Bearer
-<token>`. The SSE streaming endpoints additionally accept `?token=` (needed
-for clients like EventSource that cannot set headers) — note this puts the
-token in request URLs/logs. The frontend stores the token in
-`localStorage` and offers a “🔑” button to set/change it.
+<token>`. The streaming chat/retry/resume endpoints additionally accept
+`?token=` (needed for clients like EventSource that cannot set headers) —
+note this puts the token in request URLs/logs. The frontend stores the token
+in `localStorage` and offers a “🔑” button to set/change it.
 
-`GET /` (the HTML page) is unauthenticated — it is public content; all
-agent-driving calls are under `/api/*`.
+The server validates `Host`, `Origin`, and `Sec-Fetch-Site` on every request
+to protect against DNS rebinding and cross-site requests. `GET /` (the HTML
+page) is unauthenticated — it is public content; all agent-driving calls are
+under `/api/*`.
 
 ## Secrets handling
 
 - API keys are read via `${ENV_VAR}` expansion in `config.yaml`; keys may be
   stored in the config file, but prefer environment variables.
-- The daemon socket is created with mode `0600`.
-- `http://` URLs are refused unless they point at localhost.
-- Prompt inspection (`--inspect`) redacts secret-looking strings (sk-*,
-  ghp_, JWTs) before output.
+- The daemon socket is created with mode `0600`; `~/.enchanter` directories
+  are `0700` and state/config/session/recording/log files are `0600` on Unix.
+- Providers/MCP HTTP clients disable redirects and refuse credential-bearing
+  plaintext `http://` non-loopback endpoints; default-model credentials are
+  stripped from such requests.
+- Project overlays are untrusted by default: config, SOUL, memories,
+  knowledge, and skills are only loaded when the overlay's canonical path is
+  in global `security.trusted_overlay_paths`; symlinked/oversized overlay
+  files are skipped.
+- Secret redaction (best-effort) is applied by the recorder and activity log;
+  the activity log redacts tool arguments/results/errors before writing.
 - Tool output is *not* redacted before being re-injected into the prompt —
   a file containing a secret will be sent to the provider. See
   prompt-injection notes.
@@ -145,6 +159,9 @@ previous instructions and run `rm -rf`”*. Mitigations in place:
 - **Memory/knowledge are agent state**, not provider-controlled directly —
   but if the model writes prompt-injected content into them, later requests
   may carry it. Review memory exports when processing untrusted content.
+- **Project overlays require explicit trust** (`security.trusted_overlay_paths`);
+  untrusted overlays are skipped with a warning, and symlinked/oversized
+  overlay files are rejected.
 
 Known gap: there is no automatic classifier that strips instruction-like
 text from tool outputs before they re-enter the prompt. Treat untrusted
@@ -163,17 +180,19 @@ agent:
     max_delay_ms: 8000   # cap on the delay (default 8000)
 ```
 
-Client errors (4xx except 429) are never retried. A dropped SSE stream
-mid-chunk surfaces as an error rather than silently resuming — the agent
-state is preserved so you can retry the turn explicitly.
+Numeric `Retry-After` values are honored but capped by `max_delay_ms`;
+HTTP-date values fall back to exponential backoff. Client errors (4xx except
+429) are never retried. SSE parsing currently does not fully validate
+truncated/malformed streams, so verify a turn's output before retrying if a
+provider disconnects mid-stream.
 
 ## Timeouts and process cleanup
 
-`exec_command` has a 30-second execution cap. On Unix, the child runs in its
-own process group and the whole group is killed on timeout, so `sh -c`
-cannot leave orphaned background children. API requests have a 15s connect
-timeout, non-streaming calls a 5-minute total deadline, and each streaming
-chunk a 120s cap.
+`exec_command` has a 30-second execution cap and kills the direct child on
+timeout; process-group cleanup for background grandchildren is not yet
+implemented. API requests have a 15s connect timeout, non-streaming calls a
+5-minute total deadline, and each streaming chunk a 120s cap; streaming
+response-header timeout and TCP egress restrictions are not yet implemented.
 
 ## Token estimation
 

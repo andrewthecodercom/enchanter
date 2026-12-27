@@ -1234,11 +1234,11 @@ async fn refresh_stores_from_disk(state: &WebState) {
         .as_ref()
         .and_then(|cwd| crate::overlay::discover_overlay(cwd))
         .map(|p| crate::overlay::analyze_overlay(&p));
-    match crate::overlay::load_memories(overlay.as_ref()) {
+    match crate::overlay::load_memories(overlay.as_ref(), &state.config) {
         Ok(m) => *state.memory.lock().await = m,
         Err(e) => eprintln!("web: failed to reload memory: {}", e),
     }
-    match crate::overlay::load_knowledge(overlay.as_ref()) {
+    match crate::overlay::load_knowledge(overlay.as_ref(), &state.config) {
         Ok(k) => *state.kstore.lock().await = k,
         Err(e) => eprintln!("web: failed to reload knowledge store: {}", e),
     }

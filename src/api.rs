@@ -324,6 +324,7 @@ impl LlmClient {
     ) -> Self {
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client builder should not fail with these settings");
         Self {

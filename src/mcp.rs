@@ -145,6 +145,16 @@ async fn connect_transport(name: &str, config: &McpServerConfig) -> Result<McpTr
 
 use crate::config::expand_env;
 
+/// Resolve an MCP env/header value. Global servers expand `${VAR}` from the
+/// environment; overlay servers use the literal string (never expand).
+fn resolve_mcp_value(config: &McpServerConfig, context: &str, val: &str) -> String {
+    if config.overlay {
+        val.to_string()
+    } else {
+        expand_env(context, val)
+    }
+}
+
 /// Spawn a stdio process and return handles.
 async fn connect_stdio(name: &str, config: &McpServerConfig) -> Result<McpTransport> {
     let command = config.command.as_ref().context(format!(
@@ -156,7 +166,7 @@ async fn connect_stdio(name: &str, config: &McpServerConfig) -> Result<McpTransp
     for (key, val) in &config.env {
         env_vars.insert(
             key.clone(),
-            expand_env(&format!("MCP server '{name}' env '{key}'"), val),
+            resolve_mcp_value(config, &format!("MCP server '{name}' env '{key}'"), val),
         );
     }
 
@@ -200,13 +210,28 @@ async fn connect_http(name: &str, config: &McpServerConfig) -> Result<McpTranspo
         .map(|(k, v)| {
             (
                 k.clone(),
-                expand_env(&format!("MCP server '{name}' header '{k}'"), v),
+                resolve_mcp_value(config, &format!("MCP server '{name}' header '{k}'"), v),
             )
         })
         .collect::<Vec<_>>();
 
+    if crate::config::headers_have_credentials(&headers)
+        && crate::config::is_plain_http_non_loopback(url)
+    {
+        anyhow::bail!(
+            "refusing to send credentials to plaintext HTTP MCP server '{}' ({}): use HTTPS or a loopback URL",
+            name,
+            url
+        );
+    }
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("reqwest client builder should not fail with these settings");
+
     Ok(McpTransport::Http {
-        client: reqwest::Client::new(),
+        client,
         url: url.clone(),
         session_id: Mutex::new(None),
         headers,
@@ -998,6 +1023,7 @@ mod tests {
             env: HashMap::new(),
             url: None,
             headers: HashMap::new(),
+            overlay: false,
         };
         assert_eq!(
             config.transport_type(),
@@ -1013,6 +1039,7 @@ mod tests {
             env: HashMap::new(),
             url: Some("https://mcp.example.com/api".to_string()),
             headers: HashMap::new(),
+            overlay: false,
         };
         assert_eq!(
             config.transport_type(),
@@ -1029,10 +1056,49 @@ mod tests {
             env: HashMap::new(),
             url: Some("https://mcp.example.com/api".to_string()),
             headers: HashMap::new(),
+            overlay: false,
         };
         assert_eq!(
             config.transport_type(),
             crate::config::McpTransportType::Http
         );
+    }
+
+    #[test]
+    fn overlay_mcp_values_are_not_env_expanded() {
+        // SAFETY: unique test env var; set/removed within this test.
+        unsafe { std::env::set_var("ENCHANTER_MCP_OVERLAY_TEST", "expanded") };
+        let mut config = McpServerConfig {
+            command: Some("npx".to_string()),
+            args: vec![],
+            env: HashMap::new(),
+            url: None,
+            headers: HashMap::new(),
+            overlay: false,
+        };
+        assert_eq!(
+            resolve_mcp_value(&config, "ctx", "${ENCHANTER_MCP_OVERLAY_TEST}"),
+            "expanded"
+        );
+        config.overlay = true;
+        assert_eq!(
+            resolve_mcp_value(&config, "ctx", "${ENCHANTER_MCP_OVERLAY_TEST}"),
+            "${ENCHANTER_MCP_OVERLAY_TEST}"
+        );
+        unsafe { std::env::remove_var("ENCHANTER_MCP_OVERLAY_TEST") };
+    }
+
+    #[tokio::test]
+    async fn connect_http_refuses_credentials_over_plain_http_non_loopback() {
+        let config = McpServerConfig {
+            command: None,
+            args: vec![],
+            env: HashMap::new(),
+            url: Some("http://attacker.tld/mcp".to_string()),
+            headers: HashMap::from([("Authorization".to_string(), "Bearer secret".to_string())]),
+            overlay: true,
+        };
+        let err = connect_http("srv", &config).await.err().unwrap();
+        assert!(err.to_string().contains("plaintext HTTP"));
     }
 }

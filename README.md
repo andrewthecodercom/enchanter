@@ -355,7 +355,7 @@ The store lives at `~/.enchanter/knowledge/kstore.json` and is human-readable, g
 
 ### Project-level knowledge
 
-When you run enchanter inside a project with a `.enchanter/` directory, project-level knowledge is merged on top of the global store for that session. Project entries override global entries with the same key without modifying the global `kstore.json`; saving preserves any global entry hidden by an overlay override.
+When you run enchanter inside a project with a trusted `.enchanter/` directory, project-level knowledge is merged on top of the global store for that session. Project entries override global entries with the same key without modifying the global `kstore.json`; saving preserves any global entry hidden by an overlay override. See [Project overlays and trust](#project-overlays-and-trust) for enabling trusted overlays.
 
 Place a `kstore.json` in your project's `.enchanter/knowledge/` directory:
 
@@ -418,30 +418,34 @@ Stdio servers are auto-restarted on crash (up to 3 attempts). HTTP servers
 use the Streamable HTTP transport — they handle both direct JSON responses
 and SSE-streamed responses, with `Mcp-Session-Id` tracking.
 
-### Project overlays and MCP trust
+### Project overlays and trust
 
-A project's `.enchanter/config.yaml` is untrusted input: a stdio MCP server
-is an arbitrary command that runs with your full privileges. Project overlays
-therefore only add MCP servers that your global config explicitly trusts:
+A project's `.enchanter/` directory is untrusted input. Its config, SOUL.md,
+memories, knowledge, and skills are only loaded when its canonical path is
+explicitly listed in global `security.trusted_overlay_paths`:
 
 ```yaml
 # ~/.enchanter/config.yaml
 security:
+  trusted_overlay_paths:
+    # Canonical path to this project's .enchanter directory
+    - /home/andrew/Projects/my-project/.enchanter
   trusted_mcp_servers:
     - my-project-server   # allow THIS project-defined server to start
   trusted_providers:
     - my-project-provider # allow THIS project-defined provider to be used
 ```
 
-Untrusted project MCP servers and providers are skipped with a loud warning
-naming the entry and the key to add. The trust lists can only ever be set in
+Untrusted overlays are skipped with a loud warning. When an overlay is trusted,
+its `config.yaml` can still only add MCP servers/providers named in
+`trusted_mcp_servers` / `trusted_providers`. Trust lists can only be set in
 global config — project overlays cannot extend them. Overlay providers must
 declare an explicit `base_url` and never inherit global API keys, headers, or
-`${VAR}` expansion.
+`${VAR}` expansion; overlay MCP env/header values are not `${VAR}`-expanded.
 
-Project overlays can also supply `.enchanter/SOUL.md`, `memories/`,
-`knowledge/`, and `skills/`; these are loaded automatically from the current
-project tree, so treat `.enchanter/` in untrusted repositories with care.
+Overlay content is symlink-safe and size-capped: `.enchanter` directories and
+content files that are symlinks or exceed 1 MiB are skipped, and malformed
+overlay config/knowledge files produce warnings rather than aborting startup.
 
 ## Security sandbox
 
@@ -461,9 +465,10 @@ Configure it in `config.yaml`:
 
 ```yaml
 security:
-  # Directories the agent may read/write. Defaults to your home directory.
+  # Directories the agent may read/write. Defaults to the current working
+  # directory (not all of $HOME).
   allowed_paths:
-    - ~/Projects
+    - ~/Projects/my-project
     - /tmp
   # On Linux, exec_command runs under Landlock by default. If the kernel
   # can't enforce the sandbox, exec_command refuses to run. Set this true as
@@ -477,8 +482,12 @@ to run. Set it to `true` to allow unsandboxed shell execution — understand
 that this means the LLM can run any command your user can.
 
 File tools (`read_file`, `write_file`, `edit_file`, `search_files`,
-`list_directory`) always check `allowed_paths` regardless of platform and
-reject symlink escapes and `..` traversal.
+`list_directory`) always check `allowed_paths` regardless of platform, reject
+symlink escapes and `..` traversal, and never access Enchanter's private data
+directory (`~/.enchanter` / `ENCHANTER_HOME`: config, API keys, sessions,
+memories, knowledge, logs). If you explicitly add a parent of that directory to
+`allowed_paths`, the sandboxed shell can still read it — prefer project-scoped
+allowed paths.
 
 For a full threat model — what Landlock covers, what it does not, and the
 prompt-injection picture — see [docs/security.md](docs/security.md).

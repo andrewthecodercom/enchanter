@@ -45,9 +45,25 @@ impl Recorder {
     /// Create a new recorder that writes to the given file path.
     /// If redact_fields is true, additional user-specified fields are redacted
     /// beyond the default API key redaction (REQ-REC-005).
+    /// Recordings may contain sensitive conversation/tool data, so on Unix the
+    /// file is created (or tightened) owner-only with mode 0600.
     pub fn new(path: &Path, redact_fields: bool) -> Result<Self> {
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)
+                .with_context(|| format!("creating recording file at {}", path.display()))?
+        };
+        #[cfg(not(unix))]
         let file = std::fs::File::create(path)
             .with_context(|| format!("creating recording file at {}", path.display()))?;
+        // mode() only applies at creation — tighten a pre-existing file too.
+        crate::home::set_private_file_perms(path);
         Ok(Self {
             writer: std::io::BufWriter::new(file),
             seq: 0,
@@ -379,5 +395,16 @@ mod tests {
 
         let events = read_recording(&path).unwrap();
         assert_eq!(events.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recording_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("perms.jsonl");
+        let _recorder = Recorder::new(&path, false).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

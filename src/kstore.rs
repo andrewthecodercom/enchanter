@@ -21,6 +21,52 @@ use std::path::PathBuf;
 
 use crate::home;
 
+/// Maximum size (bytes) of an overlay kstore.json accepted for reading.
+const OVERLAY_KSTORE_FILE_MAX: u64 = 1024 * 1024;
+
+/// Private file mode for kstore.json (owner read/write only).
+#[cfg(unix)]
+const PRIVATE_FILE_MODE: u32 = 0o600;
+/// Private directory mode for the knowledge directory.
+#[cfg(unix)]
+const PRIVATE_DIR_MODE: u32 = 0o700;
+
+/// Create `dir` (and parents) and tighten its permissions to 0o700 on Unix.
+fn ensure_private_dir(dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dir).context("creating knowledge directory")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(PRIVATE_DIR_MODE));
+    }
+    Ok(())
+}
+
+/// Write `content` to `path`, restricting the file to 0o600 on Unix (also
+/// fixing pre-existing permissions).
+fn write_private_file(path: &std::path::Path, content: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(PRIVATE_FILE_MODE)
+            .open(path)
+            .with_context(|| format!("writing {}", path.display()))?;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(PRIVATE_FILE_MODE));
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))
+    }
+}
+
 // ── Data model ──
 
 /// Source of a knowledge entry.
@@ -160,7 +206,7 @@ impl KnowledgeStore {
     /// not accumulate project-scoped facts.
     pub fn save(&self) -> Result<()> {
         let dir = knowledge_dir();
-        std::fs::create_dir_all(&dir).context("creating knowledge directory")?;
+        ensure_private_dir(&dir)?;
         let path = kstore_path();
         let persistable = Self {
             entries: self.entries_for_save(),
@@ -169,7 +215,7 @@ impl KnowledgeStore {
         };
         let content =
             serde_json::to_string_pretty(&persistable).context("serializing knowledge store")?;
-        std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
+        write_private_file(&path, &content)?;
         Ok(())
     }
 
@@ -278,13 +324,48 @@ impl KnowledgeStore {
     /// Returns the number of entries overridden.
     pub fn merge_from_dir(&mut self, dir: &std::path::Path) -> Result<usize> {
         let path = dir.join("kstore.json");
-        if !path.exists() {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => return Ok(0),
+        };
+        if !meta.file_type().is_file() {
+            eprintln!(
+                "warning: skipping project overlay file {} (not a regular file)",
+                path.display()
+            );
             return Ok(0);
         }
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading project {}", path.display()))?;
-        let project_store: KnowledgeStore = serde_json::from_str(&content)
-            .with_context(|| format!("parsing project {}", path.display()))?;
+        if meta.len() > OVERLAY_KSTORE_FILE_MAX {
+            eprintln!(
+                "warning: skipping project overlay file {} ({} bytes exceeds {} byte limit)",
+                path.display(),
+                meta.len(),
+                OVERLAY_KSTORE_FILE_MAX
+            );
+            return Ok(0);
+        }
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!(
+                    "warning: skipping project overlay file {}: {}",
+                    path.display(),
+                    e
+                );
+                return Ok(0);
+            }
+        };
+        let project_store: KnowledgeStore = match serde_json::from_str(&content) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "warning: skipping project overlay file {}: {}",
+                    path.display(),
+                    e
+                );
+                return Ok(0);
+            }
+        };
 
         let overridden = project_store
             .entries
@@ -605,6 +686,66 @@ mod tests {
             !global
                 .entries_for_save()
                 .contains_key("environment.rust_version")
+        );
+    }
+
+    #[test]
+    fn merge_from_dir_skips_symlink_oversized_and_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Symlinked kstore.json is skipped.
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("real.json");
+            let mut project = KnowledgeStore::default();
+            project.store("k", "v", Category::Fact, Source::Told);
+            std::fs::write(&real, serde_json::to_string(&project).unwrap()).unwrap();
+            let overlay = dir.path().join("symlink-overlay");
+            std::fs::create_dir_all(&overlay).unwrap();
+            std::os::unix::fs::symlink(&real, overlay.join("kstore.json")).unwrap();
+
+            let mut global = KnowledgeStore::default();
+            assert_eq!(global.merge_from_dir(&overlay).unwrap(), 0);
+            assert!(global.get("k").is_none());
+        }
+
+        // Oversized kstore.json is skipped.
+        let big = dir.path().join("big");
+        std::fs::create_dir_all(&big).unwrap();
+        std::fs::write(
+            big.join("kstore.json"),
+            "x".repeat((1024 * 1024 + 1) as usize),
+        )
+        .unwrap();
+        let mut global = KnowledgeStore::default();
+        assert_eq!(global.merge_from_dir(&big).unwrap(), 0);
+
+        // Malformed JSON is skipped (no error).
+        let bad = dir.path().join("bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("kstore.json"), "{ not json").unwrap();
+        assert_eq!(global.merge_from_dir(&bad).unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_file_and_dir_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kstore.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_file(&path, "new").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let sub = dir.path().join("knowledge");
+        ensure_private_dir(&sub).unwrap();
+        assert_eq!(
+            std::fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
+            0o700
         );
     }
 }

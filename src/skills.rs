@@ -29,6 +29,16 @@ use walkdir::WalkDir;
 
 use crate::home;
 
+/// Maximum size (bytes) of a SKILL.md file accepted for parsing.
+const SKILL_FILE_MAX: u64 = 1024 * 1024;
+
+/// True when `path` is a regular file and not a symlink.
+fn is_regular_file_no_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone)]
 pub struct Skill {
     pub name: String,
@@ -83,6 +93,8 @@ impl SkillsIndex {
 
     /// Merge project overlay skills from a directory.
     /// Adds skills that don't already exist in the index (additive only).
+    /// Does not follow symlinks and only parses regular, non-symlink
+    /// SKILL.md files within the size cap.
     pub fn merge_from_dir(&mut self, dir: &Path) -> Result<()> {
         if !dir.exists() {
             return Ok(());
@@ -92,12 +104,21 @@ impl SkillsIndex {
             self.skills.iter().map(|s| s.name.clone()).collect();
 
         for entry in WalkDir::new(dir)
-            .follow_links(true)
+            .follow_links(false)
             .into_iter()
             .filter_map(|e| e.ok())
         {
-            if entry.file_name() == "SKILL.md"
-                && let Some(skill) = parse_skill_file(entry.path(), dir)
+            if entry.file_name() != "SKILL.md" {
+                continue;
+            }
+            if !is_regular_file_no_symlink(entry.path()) {
+                eprintln!(
+                    "warning: skipping project overlay skill {} (not a regular file)",
+                    entry.path().display()
+                );
+                continue;
+            }
+            if let Some(skill) = parse_skill_file(entry.path(), dir)
                 && !existing_names.contains(&skill.name)
             {
                 // Register the name as we go so two skills with the same name
@@ -147,6 +168,10 @@ impl SkillsIndex {
 }
 
 fn parse_skill_file(path: &Path, skills_dir: &Path) -> Option<Skill> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > SKILL_FILE_MAX {
+        return None;
+    }
     let content = std::fs::read_to_string(path).ok()?;
     let (frontmatter, body) = parse_frontmatter(&content);
 
@@ -216,5 +241,51 @@ mod tests {
         let (fm, body) = parse_frontmatter(content);
         assert!(fm.name.is_none());
         assert_eq!(body, content);
+    }
+
+    #[test]
+    fn merge_from_dir_skips_symlinks_and_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills_dir = dir.path().join("skills");
+        std::fs::create_dir_all(skills_dir.join("good")).unwrap();
+        std::fs::write(
+            skills_dir.join("good").join("SKILL.md"),
+            "---\nname: good-skill\ndescription: ok\n---\nbody",
+        )
+        .unwrap();
+
+        let mut index = SkillsIndex::default();
+        index.merge_from_dir(&skills_dir).unwrap();
+        assert!(index.find("good-skill").is_some());
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("SKILL.md"), "---\nname: evil-skill\n---\nbody").unwrap();
+            std::os::unix::fs::symlink(&outside, skills_dir.join("linked-dir")).unwrap();
+            std::fs::create_dir_all(skills_dir.join("linked-file")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("SKILL.md"),
+                skills_dir.join("linked-file").join("SKILL.md"),
+            )
+            .unwrap();
+
+            let mut index = SkillsIndex::default();
+            index.merge_from_dir(&skills_dir).unwrap();
+            assert!(index.skills.iter().all(|s| s.name != "evil-skill"));
+        }
+
+        // Oversized SKILL.md is skipped.
+        let big = dir.path().join("big-skills");
+        std::fs::create_dir_all(big.join("big")).unwrap();
+        std::fs::write(
+            big.join("big").join("SKILL.md"),
+            "y".repeat(1024 * 1024 + 1),
+        )
+        .unwrap();
+        let mut index = SkillsIndex::default();
+        index.merge_from_dir(&big).unwrap();
+        assert!(index.skills.is_empty());
     }
 }

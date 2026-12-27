@@ -11,6 +11,9 @@ Security hardening, web lifecycle fixes, and memory data-loss fixes from the
 2026-12-27 code review.
 
 ### Added
+- `security.trusted_overlay_paths` gates project overlay content and config by
+  canonical `.enchanter` path (global config only); untrusted overlays are
+  skipped with a warning.
 - `security.trusted_providers` gates project-overlay providers (global config
   only); trusted overlay providers must declare an explicit `base_url`.
 - Web Host/Origin/`Sec-Fetch-Site` validation on all routes; non-loopback
@@ -23,8 +26,20 @@ Security hardening, web lifecycle fixes, and memory data-loss fixes from the
 ### Changed
 - Landlock sandbox requires Landlock ABI V9 (`ResolveUnix`) and full
   enforcement; pathname Unix-domain socket connects are denied.
+- Default `security.allowed_paths` is now the current working directory rather
+  than all of `$HOME`; file tools always deny access to `~/.enchanter` /
+  `ENCHANTER_HOME`.
+- Project overlay content requires explicit path trust, rejects symlinked
+  overlay directories/files, caps overlay files at 1 MiB, and treats malformed
+  overlay config/knowledge errors as warnings instead of fatal startup errors.
 - Overlay providers never inherit global API keys/headers or expand `${VAR}`;
-  untrusted overlay providers and MCP servers are skipped with a warning.
+  overlay MCP env/header values are never `${VAR}`-expanded and overlay MCP
+  servers are skipped unless trusted by name and path.
+- Credential-bearing providers/MCP HTTP clients disable redirects and refuse
+  credentials over plaintext non-loopback HTTP; default-model plain HTTP
+  credentials are stripped.
+- Unix permissions tightened: `~/.enchanter` dirs use 0700 and state/config/
+  session/recording/log/memory/kstore files use 0600.
 - Web session lifecycle uses one atomic `SessionState`; `/api/stop` keeps the
   server busy until cleanup, failed rebuilds recover, and memory/kstore/model
   snapshots stay synchronized across turns, stops, and resumes.
@@ -40,6 +55,11 @@ Security hardening, web lifecycle fixes, and memory data-loss fixes from the
   report success for failed requests.
 - `write_file`/`edit_file` reject symlink-parent and dangling-symlink escapes;
   `search_files` validates `file_glob` and skips symlinks outside allowed paths.
+- `config --edit` clears an existing API key when the base URL changes and the
+  user leaves the key blank, preventing a stored key from being sent to a new
+  endpoint.
+- Activity-log tool arguments/results/errors are redacted; secret redaction
+  also covers opaque `Authorization: Bearer` tokens and is UTF-8 boundary safe.
 - Project overlay discovery no longer treats the global `~/.enchanter` as an
   overlay; saving after an overlay override preserves the shadowed global
   knowledge entry.

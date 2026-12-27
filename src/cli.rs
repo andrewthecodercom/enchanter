@@ -221,10 +221,10 @@ pub async fn run(args: Args) -> Result<()> {
         .map(|path| crate::overlay::analyze_overlay(&path));
 
     let config = crate::overlay::load_config(overlay.as_ref())?;
-    let soul = crate::overlay::load_soul(overlay.as_ref())?;
-    let memory = crate::overlay::load_memories(overlay.as_ref())?;
-    let kstore = crate::overlay::load_knowledge(overlay.as_ref())?;
-    let skills = crate::overlay::discover_skills(overlay.as_ref())?;
+    let soul = crate::overlay::load_soul(overlay.as_ref(), &config)?;
+    let memory = crate::overlay::load_memories(overlay.as_ref(), &config)?;
+    let kstore = crate::overlay::load_knowledge(overlay.as_ref(), &config)?;
+    let skills = crate::overlay::discover_skills(overlay.as_ref(), &config)?;
 
     if let Some(cmd) = &args.command {
         return handle_command(cmd, &config, &soul, &memory, &kstore, &skills).await;
@@ -299,10 +299,10 @@ pub async fn run(args: Args) -> Result<()> {
     // Inline mode (current behavior)
     // Overlay already discovered above — just reload with overlay
     let config = crate::overlay::load_config(overlay.as_ref())?;
-    let soul = crate::overlay::load_soul(overlay.as_ref())?;
-    let memory = crate::overlay::load_memories(overlay.as_ref())?;
-    let kstore = crate::overlay::load_knowledge(overlay.as_ref())?;
-    let skills = crate::overlay::discover_skills(overlay.as_ref())?;
+    let soul = crate::overlay::load_soul(overlay.as_ref(), &config)?;
+    let memory = crate::overlay::load_memories(overlay.as_ref(), &config)?;
+    let kstore = crate::overlay::load_knowledge(overlay.as_ref(), &config)?;
+    let skills = crate::overlay::discover_skills(overlay.as_ref(), &config)?;
 
     // Resolve initial model: -m flag > config
     let resolved = if let Some(model_flag) = &args.model {

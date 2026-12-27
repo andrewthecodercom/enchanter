@@ -207,6 +207,11 @@ pub fn redact_secrets(text: &str) -> String {
             r"\beyJ[a-zA-Z0-9_\-]+\.[a-zA-Z0-9_\-]+\.[a-zA-Z0-9_\-]+",
         )
         .unwrap(),
+        // Authorization headers carrying an opaque Bearer token.
+        regex::Regex::new(
+            r"(?i)\b(authorization|proxy-authorization)\s*[:=]\s*bearer\s+\S+",
+        )
+        .unwrap(),
         // Generic key/value forms: api_key, secret, token, password, bearer.
         regex::Regex::new(
             r#"(?i)(api[_-]?key|secret|token|password|passwd|bearer|authorization)\s*[:=]\s*["']?[a-zA-Z0-9_\-\.]{8}[a-zA-Z0-9_\-\.]+"#,
@@ -219,7 +224,10 @@ pub fn redact_secrets(text: &str) -> String {
     for pattern in &key_patterns {
         result = pattern
             .replace_all(&result, |caps: &regex::Captures| {
-                format!("{}...", &caps[0][..caps[0].len().min(8)])
+                // Take 8 *chars*, not 8 bytes: Unicode whitespace inside the
+                // match (e.g. NBSP after `api-key`) must not split a UTF-8 char.
+                let prefix: String = caps[0].chars().take(8).collect();
+                format!("{}...", prefix)
             })
             .to_string();
     }
@@ -295,6 +303,41 @@ mod tests {
         assert!(!redacted.contains(ghp), "GitHub token leaked: {redacted}");
         assert!(!redacted.contains(jwt), "JWT leaked: {redacted}");
         assert!(!redacted.contains(aws), "AWS key leaked: {redacted}");
+    }
+
+    #[test]
+    fn test_redact_authorization_bearer_opaque_token() {
+        let text = "Authorization: Bearer abcdefghijklmnop";
+        let redacted = redact_secrets(text);
+        assert!(
+            !redacted.contains("abcdefghijklmnop"),
+            "Bearer token leaked: {redacted}"
+        );
+        // Case-insensitive and proxy header variant.
+        let text = "proxy-authorization: bearer ZYXWVUTSRQPONMLK";
+        let redacted = redact_secrets(text);
+        assert!(
+            !redacted.contains("ZYXWVUTSRQPONMLK"),
+            "proxy Bearer token leaked: {redacted}"
+        );
+    }
+
+    #[test]
+    fn test_redact_unicode_nbsp_does_not_panic() {
+        // NBSP (U+00A0) is matched by `\s` in the Unicode-aware regex; the
+        // replacement prefix must slice on char boundaries, not bytes.
+        let text = "api-key\u{00a0}:supersecretvalue123";
+        let redacted = redact_secrets(text);
+        assert!(
+            !redacted.contains("supersecretvalue123"),
+            "secret leaked: {redacted}"
+        );
+        let text = "authorization\u{00a0}:\u{00a0}supersecretvalue123";
+        let redacted = redact_secrets(text);
+        assert!(
+            !redacted.contains("supersecretvalue123"),
+            "secret leaked: {redacted}"
+        );
     }
 
     #[test]

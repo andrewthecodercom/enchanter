@@ -67,6 +67,62 @@ fn path_is_allowed(resolved_path: &Path, allowed: &[PathBuf]) -> bool {
     allowed.iter().any(|dir| resolved_path.starts_with(dir))
 }
 
+/// Canonicalize `path` if it exists; otherwise canonicalize its longest
+/// existing ancestor and re-append the missing trailing components. Returns
+/// None only when no prefix of the path can be canonicalized.
+fn canonical_or_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut existing = path;
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            let mut resolved = canonical;
+            for part in missing.iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        let name = existing.file_name()?;
+        missing.push(name.to_os_string());
+        existing = existing.parent()?;
+    }
+}
+
+/// Pure helper: whether `path` lies inside `home`. Checks both the raw
+/// absolute prefix and the canonical forms (canonicalizing each side, or its
+/// longest existing ancestor) so symlinks pointing into `home` are caught.
+/// Canonicalizing both sides keeps Windows verbatim `\\?\` prefixes consistent.
+fn path_is_within(path: &Path, home: &Path) -> bool {
+    let absolutize = |p: &Path| -> PathBuf {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        }
+    };
+    let absolute = absolutize(path);
+    let home_abs = absolutize(home);
+    if absolute.starts_with(&home_abs) {
+        return true;
+    }
+    if let (Some(path_canon), Some(home_canon)) = (
+        canonical_or_ancestor(&absolute),
+        canonical_or_ancestor(&home_abs),
+    ) && path_canon.starts_with(&home_canon)
+    {
+        return true;
+    }
+    false
+}
+
+/// Whether `path` lies inside Enchanter's private data directory
+/// (`~/.enchanter` or `ENCHANTER_HOME`). Denies agent access to config.yaml
+/// (secrets), SOUL.md, memories, knowledge store, sessions, and logs.
+fn path_is_inside_enchanter_home(path: &Path) -> bool {
+    path_is_within(path, &crate::home::enchanter_home())
+}
+
 /// Resolve and validate a path: expand tilde, canonicalize if it exists,
 /// and check that it falls within allowed directories.
 /// Returns Ok(resolved) if allowed, Err(message) if blocked.
@@ -88,6 +144,17 @@ fn resolve_and_validate(path_str: &str, allowed: &[PathBuf]) -> Result<PathBuf, 
     {
         return Err(format!(
             "Access denied: path '{}' contains '..' component",
+            path_str
+        ));
+    }
+
+    // The agent must never read/write Enchanter's private data directory, even
+    // when it sits inside an allowed path (e.g. allowed HOME includes
+    // ~/.enchanter). Check the raw absolute path first, then the fully
+    // resolved path below (which also catches symlinks into the home dir).
+    if path_is_inside_enchanter_home(&absolute) {
+        return Err(format!(
+            "Access denied: path '{}' is inside Enchanter's private data directory",
             path_str
         ));
     }
@@ -123,6 +190,12 @@ fn resolve_and_validate(path_str: &str, allowed: &[PathBuf]) -> Result<PathBuf, 
                 let mut resolved = canonical;
                 for part in missing.iter().rev() {
                     resolved.push(part);
+                }
+                if path_is_inside_enchanter_home(&resolved) {
+                    return Err(format!(
+                        "Access denied: path '{}' is inside Enchanter's private data directory",
+                        path_str
+                    ));
                 }
                 return Ok(resolved);
             }
@@ -447,9 +520,17 @@ async fn tool_exec_command(
         None => return "Error: missing required parameter 'command'".to_string(),
     };
 
+    // Never run commands with CWD inside Enchanter's private data directory.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    if path_is_inside_enchanter_home(&cwd) {
+        return format!(
+            "Error: working directory '{}' is inside Enchanter's private data directory",
+            cwd.display()
+        );
+    }
+
     // Verify CWD is within allowed paths (the sandbox also denies access to it,
     // but this gives a clearer error than a cryptic shell failure).
-    let cwd = std::env::current_dir().unwrap_or_default();
     if !path_is_allowed(&cwd, allowed_paths) {
         return format!(
             "Error: working directory '{}' is outside allowed directories",
@@ -1617,6 +1698,86 @@ mod tests {
         assert!(
             !result.contains("TOPSECRET_SYMLINK"),
             "search_files must not read through symlinks outside allowed paths; got: {}",
+            result
+        );
+    }
+
+    #[test]
+    fn path_is_within_checks_prefix_and_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("enchanter");
+        std::fs::create_dir_all(home.join("memories")).unwrap();
+        let home = home.canonicalize().unwrap();
+
+        assert!(path_is_within(&home.join("config.yaml"), &home));
+        assert!(path_is_within(&home.join("memories").join("new.md"), &home));
+        assert!(path_is_within(&home, &home));
+        // Similar prefix but a sibling directory must not match.
+        assert!(!path_is_within(&tmp.path().join("enchanter2"), &home));
+        assert!(!path_is_within(tmp.path(), &home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_is_within_catches_symlinks_into_home() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("enchanter");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(home.join("memories")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let home = home.canonicalize().unwrap();
+
+        // A symlink outside the home pointing at a home subdir is denied.
+        let into_home = outside.join("alias");
+        symlink(home.join("memories"), &into_home).unwrap();
+        assert!(path_is_within(&into_home.join("secret.md"), &home));
+
+        // Symlinks inside the home remain denied by the raw prefix check.
+        let escape = home.join("escape");
+        symlink(&outside, &escape).unwrap();
+        assert!(path_is_within(&escape.join("notes.txt"), &home));
+    }
+
+    #[tokio::test]
+    async fn tools_reject_paths_inside_enchanter_home() {
+        let mut mem = MemoryStore::default();
+        let home = crate::home::enchanter_home();
+        let target = home.join("config.yaml");
+
+        let result = dispatch(
+            "read_file",
+            &json!({"path": target.to_string_lossy().to_string()}),
+            &mut mem,
+            &mut KnowledgeStore::default(),
+            &allowed(),
+            true,
+            &test_security(),
+        )
+        .await;
+        assert!(
+            result.contains("inside Enchanter's private data directory"),
+            "got: {}",
+            result
+        );
+
+        let result = dispatch(
+            "write_file",
+            &json!({
+                "path": home.join("newdir").join("x.txt").to_string_lossy().to_string(),
+                "content": "nope"
+            }),
+            &mut mem,
+            &mut KnowledgeStore::default(),
+            &allowed(),
+            true,
+            &test_security(),
+        )
+        .await;
+        assert!(
+            result.contains("inside Enchanter's private data directory"),
+            "got: {}",
             result
         );
     }

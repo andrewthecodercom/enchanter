@@ -12,8 +12,8 @@
 //! Masked API-key entry uses rpassword (the library Claude Code's credential
 //! storage uses for terminal secrets, claude-code/src/credentials/). Atomic
 //! config writes (write to `.tmp` then rename) avoid a truncated config.yaml if
-//! the process dies mid-write; on Unix, configs containing an API key get mode
-//! 0600 so the key isn't world-readable.
+//! the process dies mid-write; on Unix, config files always get mode 0600 so
+//! stored secrets (API keys, auth tokens, MCP headers) aren't world-readable.
 
 use anyhow::{Context, Result, bail};
 use colored::Colorize;
@@ -122,20 +122,21 @@ fn as_mapping_mut(value: &mut serde_yaml::Value) -> &mut serde_yaml::Mapping {
     value.as_mapping_mut().expect("mapping guaranteed")
 }
 
-/// Whether the config tree contains a non-empty `api_key` anywhere — the
-/// top-level model key OR any `providers.<name>.api_key`. Configs whose only
-/// secret lives under a provider still need owner-only permissions.
-fn has_api_key(value: &serde_yaml::Value) -> bool {
-    match value {
-        serde_yaml::Value::Mapping(map) => map.iter().any(|(k, v)| {
-            if k.as_str() == Some("api_key") {
-                v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false)
-            } else {
-                has_api_key(v)
-            }
-        }),
-        serde_yaml::Value::Sequence(items) => items.iter().any(has_api_key),
-        _ => false,
+/// Whether a blank API-key input must clear an existing stored key: only when
+/// the endpoint changed, so an old key is never sent to a new base URL.
+fn should_clear_existing_key(
+    api_key_provided: bool,
+    previous_base: Option<&str>,
+    new_base: &str,
+) -> bool {
+    if api_key_provided {
+        return false;
+    }
+    match previous_base {
+        Some(prev) => prev != new_base,
+        // No stored endpoint to compare against: changing to an explicit URL
+        // is a new destination, so don't reuse the old key.
+        None => true,
     }
 }
 
@@ -150,35 +151,32 @@ fn set_owner_only(path: &std::path::Path) {
 }
 
 /// Write a YAML `Value` as a config file. Atomic: writes to `config.yaml.tmp`
-/// then renames. When the config contains an api_key, permissions are
-/// restricted to owner-only on Unix.
+/// then renames. On Unix the temp file is always created owner-only (0600)
+/// before writing, because configs can hold secrets beyond `api_key`
+/// (`web.auth_token`, MCP/HTTP headers, provider keys, ...).
 pub fn write_config_value(value: &serde_yaml::Value, path: &std::path::Path) -> Result<()> {
     let yaml = serde_yaml::to_string(value)?;
     let tmp = path.with_extension("yaml.tmp");
-    if has_api_key(value) {
-        // Create the temp file owner-only *before* writing the secret, so it
+    #[cfg(unix)]
+    {
+        // Create the temp file owner-only *before* writing any secret, so it
         // is never briefly world-readable (default umask creates 0644).
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .with_context(|| format!("writing {}", tmp.display()))?;
-            f.write_all(yaml.as_bytes())
-                .with_context(|| format!("writing {}", tmp.display()))?;
-            // mode() only applies at creation — fix up a pre-existing tmp file.
-            set_owner_only(&tmp);
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&tmp, &yaml).with_context(|| format!("writing {}", tmp.display()))?;
-        }
-    } else {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        f.write_all(yaml.as_bytes())
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        // mode() only applies at creation — fix up a pre-existing tmp file.
+        set_owner_only(&tmp);
+    }
+    #[cfg(not(unix))]
+    {
         std::fs::write(&tmp, &yaml).with_context(|| format!("writing {}", tmp.display()))?;
     }
     std::fs::rename(&tmp, path)
@@ -376,6 +374,14 @@ fn run_flow(existing: Option<&Config>, seed_files: bool, title: &str) -> Result<
     // Preserve unrelated top-level keys (agent/mcp/security/providers) verbatim.
     let path = config_path();
     let mut root = read_config_value(&path);
+    // Capture the previously stored endpoint *before* mutating the model map
+    // so a blank API key on an endpoint change cannot carry an old key over.
+    let previous_base = root
+        .get("model")
+        .and_then(|m| m.get("base_url"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let mut cleared_existing_key = false;
     let model_map = as_mapping_mut(&mut root)
         .entry(serde_yaml::Value::from("model"))
         .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
@@ -396,9 +402,20 @@ fn run_flow(existing: Option<&Config>, seed_files: bool, title: &str) -> Result<
                 );
             }
             None => {
-                // "Blank to skip" means leave the existing key untouched —
-                // removing it here would silently delete a stored credential
+                // "Blank to skip" normally leaves the existing key untouched
                 // when editing an existing config (`enchanter config --edit`).
+                // But if the base URL changed, keeping the old key would send
+                // it to a different (possibly attacker-chosen) endpoint — clear
+                // it instead so the user must re-enter a key for the new host.
+                if should_clear_existing_key(false, previous_base.as_deref(), &base_url) {
+                    cleared_existing_key = m
+                        .remove(serde_yaml::Value::from("api_key"))
+                        .and_then(|v| match v {
+                            serde_yaml::Value::String(s) if !s.trim().is_empty() => Some(()),
+                            _ => None,
+                        })
+                        .is_some();
+                }
             }
         }
     }
@@ -414,6 +431,12 @@ fn run_flow(existing: Option<&Config>, seed_files: bool, title: &str) -> Result<
         "✓".green(),
         path.display().to_string().bright_white()
     );
+    if cleared_existing_key {
+        println!(
+            "  {} Base URL changed — the previously stored API key was removed so it is not sent to the new endpoint. Set a new key with `enchanter config --edit` or `--set api_key=...`.",
+            "Note:".yellow()
+        );
+    }
     Ok(true)
 }
 
@@ -733,6 +756,48 @@ mod tests {
         let cfg: Config = serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(cfg.model.api_key.as_deref(), None);
         assert_eq!(cfg.model.default.as_deref(), Some("new-model"));
+    }
+
+    #[test]
+    fn should_clear_existing_key_behavior() {
+        // A newly provided key is never "cleared".
+        assert!(!should_clear_existing_key(
+            true,
+            Some("https://old.example/v1"),
+            "https://new.example/v1"
+        ));
+        // Blank key with unchanged endpoint preserves the stored key.
+        assert!(!should_clear_existing_key(
+            false,
+            Some("https://api.openai.com/v1/chat/completions"),
+            "https://api.openai.com/v1/chat/completions"
+        ));
+        // Blank key with a changed endpoint clears the old key.
+        assert!(should_clear_existing_key(
+            false,
+            Some("https://old.example/v1"),
+            "https://new.example/v1"
+        ));
+        // Blank key with no previously stored endpoint also clears.
+        assert!(should_clear_existing_key(
+            false,
+            None,
+            "https://new.example/v1"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_config_value_is_owner_only_without_api_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        // Config with a non-api_key secret (web.auth_token) and no api_key.
+        let root: serde_yaml::Value =
+            serde_yaml::from_str("config_version: 1\nweb:\n  auth_token: secret-token\n").unwrap();
+        write_config_value(&root, &path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config files must always be owner-only");
     }
 
     #[test]
