@@ -207,18 +207,24 @@ pub fn redact_secrets(text: &str) -> String {
             r"\beyJ[a-zA-Z0-9_\-]+\.[a-zA-Z0-9_\-]+\.[a-zA-Z0-9_\-]+",
         )
         .unwrap(),
-        // Authorization headers carrying an opaque Bearer token.
+        // Authorization headers carrying an opaque Bearer/Basic/Digest token.
+        // Allows JSON-quoted keys and values (`"Authorization":"Bearer ..."`).
         regex::Regex::new(
-            r"(?i)\b(authorization|proxy-authorization)\s*[:=]\s*bearer\s+\S+",
+            r#"(?i)\b(authorization|proxy-authorization)["']?\s*[:=]\s*["']?\s*(bearer|basic|digest)\s+\S+"#,
         )
         .unwrap(),
         // Generic key/value forms: api_key, secret, token, password, bearer.
+        // Allows an optional closing quote after the key and opening quote
+        // after the delimiter for JSON-shaped input (`{"api_key":"..."}`).
         regex::Regex::new(
-            r#"(?i)(api[_-]?key|secret|token|password|passwd|bearer|authorization)\s*[:=]\s*["']?[a-zA-Z0-9_\-\.]{8}[a-zA-Z0-9_\-\.]+"#,
+            r#"(?i)(api[_-]?key|secret|token|password|passwd|bearer|authorization)["']?\s*[:=]\s*["']?[a-zA-Z0-9_\-\.]{8}[a-zA-Z0-9_\-\.]+"#,
         )
         .unwrap(),
         // Authorization headers.
-        regex::Regex::new(r"(?i)(authorization|api-key|x-api-key)\s*[:=]\s*\S{8,}").unwrap(),
+        regex::Regex::new(
+            r#"(?i)(authorization|api-key|x-api-key)["']?\s*[:=]\s*["']?\s*\S{8,}"#,
+        )
+        .unwrap(),
     ];
 
     for pattern in &key_patterns {
@@ -319,6 +325,56 @@ mod tests {
         assert!(
             !redacted.contains("ZYXWVUTSRQPONMLK"),
             "proxy Bearer token leaked: {redacted}"
+        );
+    }
+
+    #[test]
+    fn test_redact_json_quoted_keys_and_values() {
+        let text = r#"{"api_key":"opaque_secret_123","token":"tok_abcdef123456","password":"hunter2hunter2"}"#;
+        let redacted = redact_secrets(text);
+        assert!(
+            !redacted.contains("opaque_secret_123"),
+            "api_key leaked: {redacted}"
+        );
+        assert!(
+            !redacted.contains("tok_abcdef123456"),
+            "token leaked: {redacted}"
+        );
+        assert!(
+            !redacted.contains("hunter2hunter2"),
+            "password leaked: {redacted}"
+        );
+
+        let text = r#"{"Authorization":"Bearer abcdefghijklmnop"}"#;
+        let redacted = redact_secrets(text);
+        assert!(
+            !redacted.contains("abcdefghijklmnop"),
+            "JSON Bearer token leaked: {redacted}"
+        );
+    }
+
+    #[test]
+    fn test_redact_basic_and_digest_authorization() {
+        let text = "Authorization: Basic dXNlcjpwYXNzd29yZA==";
+        let redacted = redact_secrets(text);
+        assert!(
+            !redacted.contains("dXNlcjpwYXNzd29yZA=="),
+            "Basic token leaked: {redacted}"
+        );
+
+        let text =
+            r#"Authorization: Digest username="Mufasa", realm="test@example.org", nonce="abc123""#;
+        let redacted = redact_secrets(text);
+        assert!(
+            !redacted.contains("Mufasa"),
+            "Digest header leaked: {redacted}"
+        );
+
+        let text = r#"{"Authorization":"Basic dXNlcjpwYXNzd29yZA=="}"#;
+        let redacted = redact_secrets(text);
+        assert!(
+            !redacted.contains("dXNlcjpwYXNzd29yZA=="),
+            "JSON Basic token leaked: {redacted}"
         );
     }
 

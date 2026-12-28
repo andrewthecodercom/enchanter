@@ -288,6 +288,20 @@ const STREAM_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
 /// as stalled.
 const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Maximum size of a single SSE line (an unterminated line buffered across
+/// chunks). Prevents a malicious/broken server from growing the buffer without
+/// bound.
+const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+
+/// Maximum size of a non-streaming JSON response body.
+const MAX_NON_STREAM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum size of an error response body included in an error message.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum time to wait for an error response body after a non-success status.
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Backoff delay (including ±20% jitter) for a retry attempt.
 ///
 /// Exponential: `base_delay_ms * 2^attempt`, capped at `max_delay_ms`.
@@ -363,6 +377,86 @@ fn retry_after_delay(response: &reqwest::Response) -> Option<Duration> {
 /// Pause for the computed backoff (the delay already includes jitter).
 async fn sleep_backoff(delay: Duration) {
     tokio::time::sleep(delay).await;
+}
+
+// ── Bounded body reads ─────────────────────────────────────────
+
+/// Error marker used internally when a response body exceeds its byte cap.
+/// Carries the bytes read up to the cap so error-response formatting can show
+/// a truncated body instead of discarding it.
+#[derive(Debug)]
+struct BodyTooLarge {
+    limit: usize,
+    partial: Vec<u8>,
+}
+
+impl std::fmt::Display for BodyTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "response body exceeded maximum size of {} bytes",
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for BodyTooLarge {}
+
+/// Append `chunk` to `body` up to `max_bytes`. Returns true when the chunk
+/// would exceed the cap; in that case only the prefix that fits is appended.
+fn append_chunk_capped(body: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> bool {
+    if body.len().saturating_add(chunk.len()) > max_bytes {
+        let remaining = max_bytes.saturating_sub(body.len());
+        body.extend_from_slice(&chunk[..remaining]);
+        true
+    } else {
+        body.extend_from_slice(chunk);
+        false
+    }
+}
+
+/// Read a response body incrementally, erroring if it exceeds `max_bytes`.
+pub(crate) async fn read_body_capped(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    use futures_util::StreamExt;
+    let mut stream = response.bytes_stream();
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("reading response body")?;
+        if append_chunk_capped(&mut body, &chunk, max_bytes) {
+            return Err(anyhow::Error::new(BodyTooLarge {
+                limit: max_bytes,
+                partial: body,
+            }));
+        }
+    }
+    Ok(body)
+}
+
+/// Read an error response body with a short timeout and size cap, returning a
+/// lossy string. Over-cap bodies are truncated with a marker rather than
+/// failing, so the caller still sees the provider's error message.
+async fn read_error_body(response: reqwest::Response) -> String {
+    match tokio::time::timeout(
+        ERROR_BODY_TIMEOUT,
+        read_body_capped(response, MAX_ERROR_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+        Ok(Err(e)) => {
+            if let Some(over) = e.downcast_ref::<BodyTooLarge>() {
+                let mut text = String::from_utf8_lossy(&over.partial).into_owned();
+                text.push_str("… [truncated]");
+                text
+            } else {
+                format!("(failed to read error body: {e})")
+            }
+        }
+        Err(_) => "(timed out reading error body)".to_string(),
+    }
 }
 
 // ── SSE stream parsing / accumulation ──────────────────────────
@@ -807,7 +901,7 @@ impl LlmClient {
                 if !response.status().is_success() {
                     let status = response.status();
                     let retry_after = retry_after_delay(&response);
-                    let body = response.text().await.unwrap_or_default();
+                    let body = read_error_body(response).await;
                     let err = anyhow::anyhow!("API error {}: {}", status, body);
                     if !is_retryable_status(status.as_u16()) || attempt + 1 >= attempts {
                         return Err(err);
@@ -866,6 +960,12 @@ impl LlmClient {
                 if acc.done {
                     break 'stream;
                 }
+            }
+            if buffer.len() > MAX_SSE_LINE_BYTES {
+                anyhow::bail!(
+                    "SSE line exceeded maximum length of {} bytes",
+                    MAX_SSE_LINE_BYTES
+                );
             }
         }
 
@@ -982,7 +1082,7 @@ impl LlmClient {
                 if !response.status().is_success() {
                     let status = response.status();
                     let retry_after = retry_after_delay(&response);
-                    let body = response.text().await.unwrap_or_default();
+                    let body = read_error_body(response).await;
                     let err = anyhow::anyhow!("API error {}: {}", status, body);
                     if !is_retryable_status(status.as_u16()) || attempt + 1 >= attempts {
                         return Err(err);
@@ -1006,7 +1106,11 @@ impl LlmClient {
             return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("API request failed")));
         };
 
-        let chat_response: ChatResponse = response.json().await.context("parsing API response")?;
+        let body = read_body_capped(response, MAX_NON_STREAM_RESPONSE_BYTES)
+            .await
+            .context("reading API response")?;
+        let chat_response: ChatResponse =
+            serde_json::from_slice(&body).context("parsing API response")?;
 
         let choice = chat_response.choices.first();
         let content = choice.and_then(|c| c.message.content.clone());
@@ -1434,5 +1538,28 @@ mod tests {
             },
         );
         assert!(rebuild_tool_calls(accum).is_err());
+    }
+
+    #[test]
+    fn append_chunk_capped_enforces_limit() {
+        let mut body = Vec::new();
+        assert!(!append_chunk_capped(&mut body, b"hello", 10));
+        assert_eq!(body, b"hello");
+
+        // Fits exactly at the cap.
+        assert!(!append_chunk_capped(&mut body, b"world", 10));
+        assert_eq!(body, b"helloworld");
+
+        // Over the cap: appends only the fitting prefix and signals truncation.
+        assert!(append_chunk_capped(&mut body, b"!", 10));
+        assert_eq!(body, b"helloworld");
+
+        let mut body = Vec::new();
+        assert!(append_chunk_capped(&mut body, b"abcdef", 4));
+        assert_eq!(body, b"abcd");
+
+        let mut body = vec![b'x'; 3];
+        assert!(append_chunk_capped(&mut body, b"yz", 4));
+        assert_eq!(body, b"xxxy");
     }
 }

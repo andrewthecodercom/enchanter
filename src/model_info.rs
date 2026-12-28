@@ -12,6 +12,9 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
+/// Maximum size of a `/models` response body.
+const MAX_MODELS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
 /// Context window info for a model and where it came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelContextInfo {
@@ -61,8 +64,11 @@ pub async fn fetch_model_context_info(
             if !resp.status().is_success() {
                 return HashMap::new();
             }
-            match resp.json::<ModelsResponse>().await {
-                Ok(body) => parse_models_response(&body),
+            match crate::api::read_body_capped(resp, MAX_MODELS_RESPONSE_BYTES).await {
+                Ok(bytes) => match serde_json::from_slice::<ModelsResponse>(&bytes) {
+                    Ok(body) => parse_models_response(&body),
+                    Err(_) => HashMap::new(),
+                },
                 Err(_) => HashMap::new(),
             }
         }
@@ -105,11 +111,14 @@ struct ModelData {
 fn parse_models_response(body: &ModelsResponse) -> HashMap<String, ModelContextInfo> {
     let mut map = HashMap::new();
     for m in &body.data {
+        // Treat reported 0 sizes as absent so they don't override the
+        // built-in context budget table with zero.
         let size = m
             .context_length
-            .or(m.max_context_length)
-            .or(m.context_window)
-            .or(m.top_context_length);
+            .filter(|&n| n > 0)
+            .or(m.max_context_length.filter(|&n| n > 0))
+            .or(m.context_window.filter(|&n| n > 0))
+            .or(m.top_context_length.filter(|&n| n > 0));
 
         if let Some(s) = size {
             map.insert(
@@ -177,5 +186,21 @@ mod tests {
         let resp: ModelsResponse = serde_json::from_str(json).unwrap();
         let map = parse_models_response(&resp);
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn parse_response_ignores_zero_context_values() {
+        let json = r#"{
+            "data": [
+                {"id": "zero-all", "context_length": 0, "max_context_length": 0, "context_window": 0, "top_context_length": 0},
+                {"id": "fallback", "context_length": 0, "max_context_length": 32768},
+                {"id": "window", "context_length": 0, "context_window": 8192, "top_context_length": 4096}
+            ]
+        }"#;
+        let resp: ModelsResponse = serde_json::from_str(json).unwrap();
+        let map = parse_models_response(&resp);
+        assert!(!map.contains_key("zero-all"));
+        assert_eq!(map.get("fallback").unwrap().context_size, Some(32768));
+        assert_eq!(map.get("window").unwrap().context_size, Some(8192));
     }
 }

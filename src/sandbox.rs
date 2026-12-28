@@ -7,18 +7,25 @@
 //! the spawned shell to `allowed_paths` for read/write while still permitting
 //! read+execute on the system directories needed to run programs.
 //!
-//! Enforcement is tiered by the kernel's Landlock ABI so older kernels still
-//! get the strongest confinement they support:
-//! - V1+: filesystem access control (the baseline).
-//! - V4+: TCP `bind`/`connect` are handled and never granted (no `NetPort`
-//!   rules), so the sandboxed process cannot open TCP connections or listen.
-//! - V6+: scopes are applied, denying connections to abstract Unix-domain
-//!   sockets created outside the sandbox and signals sent outside the domain.
-//! - V9+: `ResolveUnix` is handled and never granted, so connecting to any
-//!   pathname Unix-domain socket (D-Bus session bus, systemd user manager,
-//!   docker.sock, ssh-agent, enchanter's daemon socket, ...) is denied.
+//! Enforcement is tiered per capability, probed independently against the
+//! running kernel, so older kernels still get the strongest confinement they
+//! support:
+//! - Filesystem access control (the baseline): V1, V2 (adds `Refer`), V3
+//!   (adds `Truncate`), V5 (adds `IoctlDev`). V4 only adds network rights and
+//!   V6+ only adds scopes, so filesystem levels are probed directly rather
+//!   than inferred from a single overall ABI number.
+//! - Network (V4+): TCP `bind`/`connect` are handled and never granted (no
+//!   `NetPort` rules), so the sandboxed process cannot open TCP connections or
+//!   listen.
+//! - Scope (V6+): scopes are applied, denying connections to abstract
+//!   Unix-domain sockets created outside the sandbox and signals sent outside
+//!   the domain.
+//! - ResolveUnix (V9+): `ResolveUnix` is handled and never granted, so
+//!   connecting to any pathname Unix-domain socket (D-Bus session bus, systemd
+//!   user manager, docker.sock, ssh-agent, enchanter's daemon socket, ...) is
+//!   denied.
 //!
-//! Older kernels enforce the rights available at their ABI; the unresolved
+//! Older kernels enforce the features available at their ABI; the unresolved
 //! layers (e.g. pathname Unix sockets before V9) are not denied on those
 //! kernels.
 //!
@@ -203,10 +210,49 @@ mod imp {
         "/dev/pts",
     ];
 
-    /// Probe whether the running kernel supports `abi` under a hard
-    /// requirement (the Landlock ruleset creation fails if any requested
-    /// filesystem right is unsupported).
-    fn probe_abi(abi: ABI) -> bool {
+    /// Landlock capabilities probed independently against the running kernel.
+    /// A single overall ABI number is not enough: V4 adds only network rights
+    /// and V6/V7/V8 add no filesystem rights (V6 adds scopes), so probing
+    /// `AccessFs::from_all(abi)` at V4/V6/V8 misdetects the kernel's actual
+    /// filesystem level and makes `apply` request rights older kernels reject.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Caps {
+        /// Highest supported filesystem access level (V1, V2, V3, or V5), or
+        /// `ABI::Unsupported` when Landlock filesystem confinement is absent.
+        fs_abi: ABI,
+        /// TCP bind/connect handling (ABI V4+).
+        net: bool,
+        /// Abstract Unix-socket and signal scoping (ABI V6+).
+        scope: bool,
+        /// `ResolveUnix` filesystem right (ABI V9+).
+        resolve_unix: bool,
+    }
+
+    impl Caps {
+        fn is_supported(&self) -> bool {
+            self.fs_abi != ABI::Unsupported
+        }
+
+        /// Filesystem rights to handle: all rights at the detected filesystem
+        /// level, plus `ResolveUnix` only when the kernel supports it.
+        fn fs_access(&self) -> BitFlags<AccessFs> {
+            let mut access = AccessFs::from_all(self.fs_abi);
+            if self.resolve_unix {
+                access |= BitFlags::<AccessFs>::from(AccessFs::ResolveUnix);
+            }
+            access
+        }
+    }
+
+    /// Filesystem probe levels, highest first. V1 is the baseline; V2 adds
+    /// `Refer`, V3 adds `Truncate`, V5 adds `IoctlDev`. V4/V6+ add no
+    /// filesystem rights.
+    const FS_PROBE_LEVELS: [ABI; 4] = [ABI::V5, ABI::V3, ABI::V2, ABI::V1];
+
+    /// Probe whether the running kernel supports filesystem access at `abi`
+    /// under a hard requirement (ruleset creation fails if any requested
+    /// right is unsupported).
+    fn probe_fs(abi: ABI) -> bool {
         Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)
             .handle_access(AccessFs::from_all(abi))
@@ -214,77 +260,109 @@ mod imp {
             .is_ok()
     }
 
-    /// Detect the highest Landlock ABI the running kernel supports, or
-    /// `ABI::Unsupported` when Landlock is unavailable.
-    fn current_abi() -> ABI {
-        for abi in [
-            ABI::V9,
-            ABI::V8,
-            ABI::V7,
-            ABI::V6,
-            ABI::V5,
-            ABI::V4,
-            ABI::V3,
-            ABI::V2,
-            ABI::V1,
-        ] {
-            if probe_abi(abi) {
-                return abi;
+    /// Probe whether TCP bind/connect handling (ABI V4+) is supported.
+    fn probe_net() -> bool {
+        Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(AccessNet::from_all(ABI::V4))
+            .and_then(|r| r.create())
+            .is_ok()
+    }
+
+    /// Probe whether scoping abstract Unix sockets and signals (ABI V6+) is
+    /// supported.
+    fn probe_scope() -> bool {
+        Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .scope(Scope::from_all(ABI::V6))
+            .and_then(|r| r.create())
+            .is_ok()
+    }
+
+    /// Probe whether `AccessFs::ResolveUnix` (ABI V9+) is supported.
+    fn probe_resolve_unix() -> bool {
+        Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(BitFlags::<AccessFs>::from(AccessFs::ResolveUnix))
+            .and_then(|r| r.create())
+            .is_ok()
+    }
+
+    /// Detect the running kernel's Landlock capabilities feature by feature.
+    fn detect_caps() -> Caps {
+        let mut fs_abi = ABI::Unsupported;
+        for abi in FS_PROBE_LEVELS {
+            if probe_fs(abi) {
+                fs_abi = abi;
+                break;
             }
         }
-        ABI::Unsupported
+        if fs_abi == ABI::Unsupported {
+            return Caps {
+                fs_abi,
+                net: false,
+                scope: false,
+                resolve_unix: false,
+            };
+        }
+        Caps {
+            fs_abi,
+            net: probe_net(),
+            scope: probe_scope(),
+            resolve_unix: probe_resolve_unix(),
+        }
     }
 
     /// Whether the running kernel can enforce the sandbox (any Landlock ABI
     /// V1+). Kernels without Landlock fail closed (the parent refuses to run
     /// unsandboxed).
     pub fn is_supported() -> bool {
-        current_abi() != ABI::Unsupported
+        detect_caps().is_supported()
     }
 
     /// Apply Landlock confinement to the current thread/process. Read+write is
     /// granted under each path in `allowed_paths` (and scratch dirs);
-    /// read+execute under system directories. The enforced feature set is
-    /// tiered by the detected ABI:
-    /// - V1+: filesystem access control.
-    /// - V4+: TCP bind/connect are handled and never granted (no `NetPort`
-    ///   rules), so all TCP networking is denied.
-    /// - V6+: scopes deny abstract Unix-socket connects and signaling outside
-    ///   the sandbox domain.
-    /// - V9+: `ResolveUnix` is handled but never granted, so every pathname
+    /// read+execute under system directories. Features are enabled only when
+    /// the corresponding probe succeeded:
+    /// - filesystem access control at the highest supported level (V1+).
+    /// - TCP bind/connect are handled and never granted (no `NetPort` rules),
+    ///   so all TCP networking is denied.
+    /// - scopes deny abstract Unix-socket connects and signaling outside the
+    ///   sandbox domain.
+    /// - `ResolveUnix` is handled but never granted, so every pathname
     ///   Unix-domain socket connect is denied.
     ///
-    /// Everything else handled at the detected ABI is denied.
+    /// Everything else handled by the ruleset is denied.
     pub fn apply(allowed_paths: &[PathBuf]) -> anyhow::Result<()> {
-        let abi = current_abi();
-        if abi == ABI::Unsupported {
+        let caps = detect_caps();
+        if !caps.is_supported() {
             anyhow::bail!("Landlock is not supported by the running kernel");
         }
-        let access_all = AccessFs::from_all(abi);
-        let access_rx = AccessFs::from_read(abi);
+        let fs_access = caps.fs_access();
+        let access_rx = AccessFs::from_read(caps.fs_abi);
         // Handle ResolveUnix in the ruleset but do NOT grant it in any path
         // rule: Landlock denies a handled access that no rule allows, so every
         // pathname Unix-domain socket connect is denied (D-Bus session/systemd
         // user manager, docker.sock, ssh-agent, the enchanter daemon socket,
         // and sockets under allowed_paths/scratch dirs). On kernels without
         // V9 this right does not exist and is simply not handled.
-        let access_rw = access_all & !BitFlags::<AccessFs>::from(AccessFs::ResolveUnix);
+        let access_rw = fs_access & !BitFlags::<AccessFs>::from(AccessFs::ResolveUnix);
         // File-appropriate rights for device entries: no directory-only rights
         // (Make*/Remove*/Refer), and never ResolveUnix.
         let access_file =
-            AccessFs::from_file(abi) & !BitFlags::<AccessFs>::from(AccessFs::ResolveUnix);
+            AccessFs::from_file(caps.fs_abi) & !BitFlags::<AccessFs>::from(AccessFs::ResolveUnix);
 
         let mut ruleset = Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)
-            .handle_access(access_all)?;
-        if abi >= ABI::V4 {
+            .handle_access(fs_access)?;
+        if caps.net {
             // Handle TCP bind/connect without adding any NetPort rule, which
             // denies all TCP networking in the sandbox.
-            ruleset = ruleset.handle_access(AccessNet::from_all(abi))?;
+            ruleset = ruleset.handle_access(AccessNet::from_all(ABI::V4))?;
         }
-        if abi >= ABI::V6 {
+        if caps.scope {
             // Scope abstract Unix sockets and signals to the sandbox domain.
-            ruleset = ruleset.scope(Scope::from_all(abi))?;
+            ruleset = ruleset.scope(Scope::from_all(ABI::V6))?;
         }
         let mut ruleset = ruleset.create()?;
 
@@ -318,6 +396,46 @@ mod imp {
             anyhow::bail!("Landlock ruleset was not fully enforced by the kernel");
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn caps_support_and_fs_access_mapping() {
+            let unsupported = Caps {
+                fs_abi: ABI::Unsupported,
+                net: false,
+                scope: false,
+                resolve_unix: false,
+            };
+            assert!(!unsupported.is_supported());
+
+            let v5 = Caps {
+                fs_abi: ABI::V5,
+                net: true,
+                scope: true,
+                resolve_unix: false,
+            };
+            assert!(v5.is_supported());
+            assert_eq!(v5.fs_access(), AccessFs::from_all(ABI::V5));
+
+            let v9 = Caps {
+                fs_abi: ABI::V5,
+                net: true,
+                scope: true,
+                resolve_unix: true,
+            };
+            assert!(v9.is_supported());
+            let expected =
+                AccessFs::from_all(ABI::V5) | BitFlags::<AccessFs>::from(AccessFs::ResolveUnix);
+            assert_eq!(v9.fs_access(), expected);
+            assert!(v9.fs_access().contains(AccessFs::ResolveUnix));
+            assert!(!v5.fs_access().contains(AccessFs::ResolveUnix));
+
+            assert_eq!(FS_PROBE_LEVELS, [ABI::V5, ABI::V3, ABI::V2, ABI::V1]);
+        }
     }
 }
 

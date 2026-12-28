@@ -834,33 +834,61 @@ async fn terminate_child(child: &mut tokio::process::Child, pid: Option<u32>) {
     let _ = child.wait().await;
 }
 
-/// Read a stream to EOF, capturing at most `MAX_EXEC_CAPTURE_BYTES` bytes.
-/// Bytes beyond the cap are drained and discarded; `truncated` is set when
-/// anything was dropped.
-async fn drain_bounded<R: tokio::io::AsyncRead + Unpin>(
-    mut reader: R,
-) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut captured = Vec::new();
-    let mut truncated = false;
+/// How long to wait for the stdout/stderr reader tasks to reach EOF after the
+/// child (and its process group) is gone. An escaped descendant such as a
+/// `setsid` process can keep the pipe write ends open indefinitely, so the
+/// wait is bounded and whatever was captured is preserved.
+const DRAIN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Shared per-stream capture state filled by a reader task.
+#[derive(Default)]
+struct DrainCapture {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+type SharedCapture = std::sync::Arc<std::sync::Mutex<DrainCapture>>;
+
+/// Read a stream to EOF, capturing at most `MAX_EXEC_CAPTURE_BYTES` bytes into
+/// `capture` as they arrive (so a later abort/cancel still keeps them). Bytes
+/// beyond the cap are drained and discarded; `truncated` is set when anything
+/// was dropped.
+async fn drain_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, capture: SharedCapture) {
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf).await {
             Ok(0) => break,
             Ok(n) => {
-                let remaining = MAX_EXEC_CAPTURE_BYTES.saturating_sub(captured.len());
+                let mut state = capture.lock().unwrap_or_else(|e| e.into_inner());
+                let remaining = MAX_EXEC_CAPTURE_BYTES.saturating_sub(state.bytes.len());
                 let take = remaining.min(n);
                 if take > 0 {
-                    captured.extend_from_slice(&buf[..take]);
+                    state.bytes.extend_from_slice(&buf[..take]);
                 }
                 if take < n {
-                    truncated = true;
+                    state.truncated = true;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+            Err(_) => break,
         }
     }
-    Ok((captured, truncated))
+}
+
+/// Wait at most `DRAIN_JOIN_TIMEOUT` for a reader task to finish; on timeout
+/// abort it and keep the bytes captured so far, marking the stream truncated.
+async fn finish_drain(
+    mut task: tokio::task::JoinHandle<()>,
+    capture: &SharedCapture,
+) -> (Vec<u8>, bool) {
+    let joined = timeout(DRAIN_JOIN_TIMEOUT, &mut task).await.is_ok();
+    if !joined {
+        task.abort();
+        let _ = task.await;
+    }
+    let mut state = capture.lock().unwrap_or_else(|e| e.into_inner());
+    let truncated = state.truncated || !joined;
+    (std::mem::take(&mut state.bytes), truncated)
 }
 
 /// Spawn `cmd` in its own Unix process group with piped, bounded stdout/stderr
@@ -892,16 +920,20 @@ async fn run_command_with_timeout(
         .take()
         .ok_or_else(|| "stderr pipe not available".to_string())?;
 
-    let stdout_task = tokio::spawn(drain_bounded(stdout));
-    let stderr_task = tokio::spawn(drain_bounded(stderr));
+    let stdout_capture: SharedCapture =
+        std::sync::Arc::new(std::sync::Mutex::new(DrainCapture::default()));
+    let stderr_capture: SharedCapture =
+        std::sync::Arc::new(std::sync::Mutex::new(DrainCapture::default()));
+    let stdout_task = tokio::spawn(drain_bounded(stdout, stdout_capture.clone()));
+    let stderr_task = tokio::spawn(drain_bounded(stderr, stderr_capture.clone()));
 
     let mut timed_out = false;
     let status = match timeout(dur, child.wait()).await {
         Ok(Ok(status)) => Some(status),
         Ok(Err(e)) => {
             terminate_child(&mut child, child_pid).await;
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
+            let _ = finish_drain(stdout_task, &stdout_capture).await;
+            let _ = finish_drain(stderr_task, &stderr_capture).await;
             return Err(e.to_string());
         }
         Err(_) => {
@@ -921,14 +953,8 @@ async fn run_command_with_timeout(
         }
     }
 
-    let (stdout, stdout_trunc) = match stdout_task.await {
-        Ok(Ok((bytes, trunc))) => (bytes, trunc),
-        _ => (Vec::new(), false),
-    };
-    let (stderr, stderr_trunc) = match stderr_task.await {
-        Ok(Ok((bytes, trunc))) => (bytes, trunc),
-        _ => (Vec::new(), false),
-    };
+    let (stdout, stdout_trunc) = finish_drain(stdout_task, &stdout_capture).await;
+    let (stderr, stderr_trunc) = finish_drain(stderr_task, &stderr_capture).await;
 
     let (success, exit_code) = match status {
         Some(status) => (status.success(), status.code()),
@@ -2230,6 +2256,27 @@ mod tests {
         assert!(out.truncated);
         assert_eq!(out.stdout.len(), MAX_EXEC_CAPTURE_BYTES);
         assert!(out.success);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn run_command_with_timeout_does_not_hang_on_escaped_pipe_holder() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("setsid sleep 5 & echo done");
+        let started = std::time::Instant::now();
+        let out = run_command_with_timeout(cmd, Duration::from_secs(2))
+            .await
+            .expect("command should run");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "command hung for {:?}",
+            started.elapsed()
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("done"),
+            "stdout={:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
     }
 
     #[cfg(unix)]

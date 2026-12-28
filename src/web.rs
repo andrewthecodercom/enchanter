@@ -1066,7 +1066,8 @@ async fn set_snapshot_idle(state: &WebState, status: Option<Value>) {
 /// Take the agent out of shared state, run one turn, and stream its events.
 /// The agent is owned by the background task for the whole turn (one
 /// conversation at a time, like the REPL); the session is restored when the
-/// turn finishes. A fresh agent is rebuilt if the turn is aborted.
+/// turn finishes. If the turn is aborted or errors, the same session is
+/// resumed from disk so conversation context is preserved.
 async fn spawn_turn(
     state: Arc<WebState>,
     prompt: Option<String>,
@@ -1104,6 +1105,10 @@ async fn spawn_turn(
             }
         },
     };
+    // Capture the session ID before the agent moves into the spawned task so
+    // an aborted/failed turn can resume the same session from disk instead of
+    // starting a fresh one.
+    let session_id = agent.session.id().to_string();
     set_snapshot_for(&state, &agent, true).await;
 
     let state2 = state.clone();
@@ -1150,7 +1155,12 @@ async fn spawn_turn(
             Ok(pair) => pair,
             Err(e) => {
                 eprintln!("{} web: failed to start turn: {}", "✗".red(), e);
-                let replacement = build_agent(&state2).await.ok();
+                let replacement = rebuild_agent_after_interruption(&state2, &session_id).await;
+                if let Some(agent) = &replacement {
+                    *state2.memory.lock().await = agent.memory.clone();
+                    *state2.kstore.lock().await = agent.kstore.clone();
+                    *state2.resolved.lock().await = agent.resolved.clone();
+                }
                 let status = replacement.as_ref().map(status_json);
                 {
                     let mut sess = state2.session.lock().await;
@@ -1211,20 +1221,17 @@ async fn spawn_turn(
             handle.abort();
             let _ = handle.await;
             eprintln!("{} web: turn stopped via /api/stop", "⟡".dimmed());
-            refresh_stores_from_disk(&state2).await;
-            build_agent(&state2).await.ok()
+            rebuild_agent_after_interruption(&state2, &session_id).await
         } else {
             match handle.await {
                 Ok(Ok(agent)) => Some(agent),
                 Ok(Err(e)) => {
                     eprintln!("{} web agent error: {}", "✗".red(), e);
-                    refresh_stores_from_disk(&state2).await;
-                    build_agent(&state2).await.ok()
+                    rebuild_agent_after_interruption(&state2, &session_id).await
                 }
                 Err(e) => {
                     eprintln!("{} web task join error: {}", "✗".red(), e);
-                    refresh_stores_from_disk(&state2).await;
-                    build_agent(&state2).await.ok()
+                    rebuild_agent_after_interruption(&state2, &session_id).await
                 }
             }
         };
@@ -1270,8 +1277,58 @@ async fn refresh_stores_from_disk(state: &WebState) {
     }
 }
 
-/// Rebuild a fresh session from the shared stores (used after a stopped/aborted
-/// turn, or when a turn failed to hand the session back).
+/// Rebuild the agent for an interrupted turn, resuming the same session from
+/// disk so conversation context and session ID survive a stop or error.
+/// Refreshes the shared stores from disk first (in case the interrupted turn
+/// or out-of-band edits changed them), and falls back to a fresh session only
+/// if resume fails.
+async fn rebuild_agent_after_interruption(
+    state: &WebState,
+    session_id: &str,
+) -> Option<AgentSession> {
+    refresh_stores_from_disk(state).await;
+    match resume_agent_by_id(state, session_id).await {
+        Ok(agent) => Some(agent),
+        Err(e) => {
+            eprintln!(
+                "web: failed to resume session '{}': {}; starting a fresh session",
+                session_id, e
+            );
+            build_agent(state).await.ok()
+        }
+    }
+}
+
+/// Resume an existing session by ID using the shared config/stores, starting
+/// MCP servers and running memory management (mirroring `build_agent`).
+async fn resume_agent_by_id(state: &WebState, session_id: &str) -> Result<AgentSession> {
+    let memory = state.memory.lock().await.clone();
+    let kstore = state.kstore.lock().await.clone();
+    let resolved = state.resolved.lock().await.clone();
+    let mut agent = AgentSession::resume(
+        state.config.clone(),
+        state.soul.clone(),
+        memory,
+        kstore,
+        state.skills.clone(),
+        resolved,
+        SessionOptions {
+            no_stream: false,
+            no_tools: false,
+            system_override: None,
+            session_name: None,
+        },
+        session_id,
+    )?;
+    if let Err(e) = agent.manage_memory().await {
+        eprintln!("web: memory management: {}", e);
+    }
+    agent.start_mcp().await;
+    Ok(agent)
+}
+
+/// Rebuild a fresh session from the shared stores (fallback when resuming an
+/// interrupted session fails, and initial agent construction).
 async fn build_agent(state: &WebState) -> Result<AgentSession> {
     let memory = state.memory.lock().await.clone();
     let kstore = state.kstore.lock().await.clone();

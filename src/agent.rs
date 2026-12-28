@@ -52,6 +52,12 @@ const BUILTIN_TOOLS: &[&str] = &[
 /// Built-in tools that are read-only and never require approval.
 const READONLY_TOOLS: &[&str] = &["read_file", "search_files", "list_directory"];
 
+/// Whether a tool mutates state that is embedded in the system prompt
+/// (memory or knowledge store), requiring a prompt refresh after dispatch.
+fn tool_mutates_prompt(name: &str) -> bool {
+    matches!(name, "memory" | "knowledge")
+}
+
 /// Prefix of the synthetic user message injected near the turn limit.
 const SOFT_LIMIT_NUDGE_PREFIX: &str = "[System] You have ";
 /// Prefix of the synthetic user message standing in for compacted history.
@@ -703,16 +709,26 @@ impl AgentSession {
 
     /// Switch model/provider. Returns a description of the new model.
     pub fn switch_model(&mut self, name: &str) -> Result<String> {
-        let new_resolved = self.config.resolve_provider(name).unwrap_or_else(|| {
-            let default = self.config.resolve_default();
+        let new_resolved = if self.config.providers.contains_key(name) {
+            self.config.resolve_provider(name).unwrap_or_else(|| {
+                let default = self.config.resolve_default();
+                ResolvedModel {
+                    model: name.to_string(),
+                    base_url: default.base_url,
+                    api_key: default.api_key,
+                    extra_headers: default.extra_headers,
+                    context_window: default.context_window,
+                }
+            })
+        } else {
+            // Bare model name: keep the current provider's connection
+            // settings (base_url, api_key, headers, context window) and only
+            // swap the model.
             ResolvedModel {
                 model: name.to_string(),
-                base_url: default.base_url,
-                api_key: default.api_key,
-                extra_headers: default.extra_headers,
-                context_window: default.context_window,
+                ..self.resolved.clone()
             }
-        });
+        };
 
         let provider_label = if self.config.providers.contains_key(name) {
             format!("{} (provider: {})", new_resolved.model, name)
@@ -1051,6 +1067,14 @@ impl AgentSession {
                     self.session.append(&tool_msg)?;
                     self.messages.push(tool_msg);
                     total_tool_calls += 1;
+
+                    // Memory/knowledge writes can change the system prompt
+                    // even when `manage_memory` did not modify the store
+                    // (under-threshold writes), so refresh messages[0] for
+                    // subsequent API calls in this turn and future turns.
+                    if tool_mutates_prompt(tool_name) {
+                        self.refresh_system_prompt();
+                    }
                 }
             } else {
                 let content = result.content;
@@ -1793,6 +1817,39 @@ mod tests {
         agent.switch_model("new-model").unwrap();
         assert!(agent.api_context_size.is_none());
         assert_eq!(agent.resolved.model, "new-model");
+    }
+
+    #[test]
+    fn switch_model_bare_name_preserves_current_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = crate::session::Session::new_in_dir("m", dir.path(), None).unwrap();
+        let mut agent = test_agent(session, None);
+        agent.resolved.base_url = "http://127.0.0.1:11434/v1/chat/completions".into();
+        agent.resolved.api_key = Some("local-key".into());
+        agent.resolved.extra_headers = vec![("X-Custom".into(), "value".into())];
+        agent.resolved.context_window = Some(32_000);
+
+        agent.switch_model("bare-model").unwrap();
+        assert_eq!(agent.resolved.model, "bare-model");
+        assert_eq!(
+            agent.resolved.base_url,
+            "http://127.0.0.1:11434/v1/chat/completions"
+        );
+        assert_eq!(agent.resolved.api_key.as_deref(), Some("local-key"));
+        assert_eq!(
+            agent.resolved.extra_headers,
+            vec![("X-Custom".to_string(), "value".to_string())]
+        );
+        assert_eq!(agent.resolved.context_window, Some(32_000));
+    }
+
+    #[test]
+    fn tool_mutates_prompt_only_for_memory_and_knowledge() {
+        assert!(tool_mutates_prompt("memory"));
+        assert!(tool_mutates_prompt("knowledge"));
+        assert!(!tool_mutates_prompt("read_file"));
+        assert!(!tool_mutates_prompt("write_file"));
+        assert!(!tool_mutates_prompt("exec_command"));
     }
 
     #[test]

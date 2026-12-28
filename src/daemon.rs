@@ -360,7 +360,7 @@ pub async fn run_daemon(idle_timeout_mins: Option<u64>) -> Result<()> {
     // Write PID file only after the listener is bound and locked down; the
     // cleanup guard covers any later error paths.
     let pid = std::process::id();
-    if let Err(e) = std::fs::write(&pid_file, pid.to_string()) {
+    if let Err(e) = home::write_private_file(&pid_file, pid.to_string().as_bytes()) {
         let _ = std::fs::remove_file(&sock_path);
         return Err(anyhow::Error::new(e))
             .with_context(|| format!("writing PID file {}", pid_file.display()));
@@ -1450,6 +1450,7 @@ pub async fn chat_via_daemon(
     // From here on the request was fully written; any failure may have
     // happened after the daemon started executing the prompt.
     let mut full_response = String::new();
+    let mut saw_done = false;
     let reader = BufReader::new(stream);
     let mut lines = reader.lines();
 
@@ -1562,8 +1563,11 @@ pub async fn chat_via_daemon(
                     };
                     eprintln!("{}", line);
                 }
-                Event::Done if !full_response.is_empty() => {
-                    println!(); // Trailing newline after content
+                Event::Done => {
+                    saw_done = true;
+                    if !full_response.is_empty() {
+                        println!(); // Trailing newline after content
+                    }
                 }
                 Event::Error { message } => {
                     return Err(chat_error(true, anyhow::anyhow!("{}", message)));
@@ -1576,10 +1580,27 @@ pub async fn chat_via_daemon(
         }
     }
 
+    ensure_daemon_done(saw_done)?;
+
     if full_response.is_empty() {
         Ok(None)
     } else {
         Ok(Some(full_response))
+    }
+}
+
+/// Ensure the daemon stream ended with an explicit `Event::Done`. A premature
+/// EOF (daemon crash/restart) must fail rather than return partial output as
+/// success. The error is marked as sent: the daemon may already have executed
+/// the prompt.
+fn ensure_daemon_done(saw_done: bool) -> Result<()> {
+    if saw_done {
+        Ok(())
+    } else {
+        Err(chat_error(
+            true,
+            anyhow::anyhow!("daemon closed connection before completion"),
+        ))
     }
 }
 
@@ -1663,6 +1684,14 @@ mod tests {
         std::fs::write(&sock, b"").unwrap();
         cleanup_owned_files(&sock, &pid_file, 424242);
         assert!(sock.exists());
+    }
+
+    #[test]
+    fn ensure_daemon_done_requires_done_event() {
+        assert!(ensure_daemon_done(true).is_ok());
+        let err = ensure_daemon_done(false).unwrap_err();
+        assert!(err.to_string().contains("before completion"));
+        assert!(chat_request_was_sent(&err));
     }
 
     #[cfg(unix)]

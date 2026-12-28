@@ -100,34 +100,97 @@ pub fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, content)
 }
 
-/// Create the home directory scaffold on first run. Returns true if created.
+/// Create the home directory scaffold on first run. Returns true if the home
+/// directory did not exist initially (preserving wizard first-run semantics).
+/// Always repairs a partial home: tightens the home and subdirectories to
+/// owner-only permissions and creates any missing scaffold files without
+/// overwriting existing SOUL.md/config.yaml.
 // Pattern adapted from hermes-agent's bootstrap: setup-hermes.sh creates
 // ~/.hermes/ with config.yaml, memory dirs, and skill dirs on first run.
 // The seed-file approach (SOUL.md, config.yaml) mirrors hermes-agent's
 // default SOUL.md seeding (hermes-agent/RELEASE_v0.3.0.md: "Seed a default
 // global SOUL.md").
 pub fn init_home() -> anyhow::Result<bool> {
-    let home = enchanter_home();
-    if home.exists() {
-        return Ok(false);
-    }
+    init_home_at(&enchanter_home())
+}
 
-    ensure_private_dir(&home)?;
+fn init_home_at(home: &Path) -> anyhow::Result<bool> {
+    let existed = home.exists();
+
+    ensure_private_dir(home)?;
 
     for subdir in HOME_SUBDIRS {
         ensure_private_dir(&home.join(subdir))?;
     }
 
     for (path, content) in SCAFFOLD_FILES {
-        write_private_file(&home.join(path), content.as_bytes())?;
+        let file_path = home.join(path);
+        if !file_path.exists() {
+            write_private_file(&file_path, content.as_bytes())?;
+        }
     }
 
-    Ok(true)
+    Ok(!existed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn init_home_at_scaffolds_and_repairs_partial_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("enchanter-home");
+
+        // Fresh home: creates scaffold and reports fresh.
+        assert!(init_home_at(&home).unwrap());
+        assert!(home.join("SOUL.md").exists());
+        assert!(home.join("config.yaml").exists());
+        for subdir in HOME_SUBDIRS {
+            assert!(home.join(subdir).is_dir(), "missing subdir {subdir}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&home), 0o700);
+            for subdir in HOME_SUBDIRS {
+                assert_eq!(mode(&home.join(subdir)), 0o700);
+            }
+            assert_eq!(mode(&home.join("SOUL.md")), 0o600);
+            assert_eq!(mode(&home.join("config.yaml")), 0o600);
+        }
+
+        // Simulate a partial home with a customized config and missing files,
+        // plus overly permissive directory modes that should be tightened.
+        write_private_file(&home.join("config.yaml"), b"custom: true\n").unwrap();
+        std::fs::remove_file(home.join("SOUL.md")).unwrap();
+        std::fs::remove_dir_all(home.join("memories")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Existing home: not fresh, but repairs missing scaffold and perms.
+        assert!(!init_home_at(&home).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(home.join("config.yaml")).unwrap(),
+            "custom: true\n"
+        );
+        assert!(home.join("SOUL.md").exists());
+        assert!(home.join("memories").is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&home), 0o700);
+            assert_eq!(mode(&home.join("memories")), 0o700);
+            assert_eq!(mode(&home.join("SOUL.md")), 0o600);
+        }
+    }
 
     #[test]
     fn write_private_file_roundtrip() {

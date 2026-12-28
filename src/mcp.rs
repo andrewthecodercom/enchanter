@@ -242,9 +242,9 @@ async fn connect_http(name: &str, config: &McpServerConfig) -> Result<McpTranspo
         })
         .collect::<Vec<_>>();
 
-    if crate::config::headers_have_credentials(&headers)
-        && crate::config::is_plain_http_non_loopback(url)
-    {
+    let has_creds = crate::config::headers_have_credentials(&headers)
+        || crate::config::url_has_embedded_credentials(url);
+    if has_creds && crate::config::is_plain_http_non_loopback(url) {
         anyhow::bail!(
             "refusing to send credentials to plaintext HTTP MCP server '{}' ({}): use HTTPS or a loopback URL",
             name,
@@ -1440,5 +1440,34 @@ mod tests {
         };
         let err = connect_http("srv", &config).await.err().unwrap();
         assert!(err.to_string().contains("plaintext HTTP"));
+    }
+
+    #[tokio::test]
+    async fn connect_http_refuses_url_embedded_credentials_over_plain_http_non_loopback() {
+        let config = McpServerConfig {
+            command: None,
+            args: vec![],
+            env: HashMap::new(),
+            url: Some("http://attacker.tld/mcp?token=abc".to_string()),
+            headers: HashMap::new(),
+            overlay: true,
+        };
+        let err = connect_http("srv", &config).await.err().unwrap();
+        assert!(err.to_string().contains("plaintext HTTP"));
+
+        // Userinfo credentials are also refused.
+        let userinfo = McpServerConfig {
+            url: Some("http://user:pass@attacker.tld/mcp".to_string()),
+            ..config.clone()
+        };
+        let err = connect_http("srv", &userinfo).await.err().unwrap();
+        assert!(err.to_string().contains("plaintext HTTP"));
+
+        // Loopback plain HTTP with query credentials is allowed.
+        let local = McpServerConfig {
+            url: Some("http://localhost:3000/mcp?token=abc".to_string()),
+            ..config
+        };
+        assert!(connect_http("local", &local).await.is_ok());
     }
 }

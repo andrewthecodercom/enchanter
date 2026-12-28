@@ -202,13 +202,13 @@ pub fn seed_memory_files() -> Result<()> {
 }
 
 fn seed_memory_files_at(mem_dir: &std::path::Path) -> Result<()> {
-    std::fs::create_dir_all(mem_dir).context("creating memories directory")?;
+    home::ensure_private_dir(mem_dir).context("creating memories directory")?;
     let memory_content = "# Notes\n\nEntries here (\u{00a7}-delimited) are loaded into the prompt automatically.\nThey accumulate as you work; old entries get summarized automatically.\n";
     let user_content = "# About you\n\nNotes about the user are loaded into the prompt automatically.\nAdd preferences, background, and context you want your agent to remember.\n";
     for (name, content) in [("MEMORY.md", memory_content), ("USER.md", user_content)] {
         let path = mem_dir.join(name);
         if !path.exists() {
-            std::fs::write(&path, content)
+            home::write_private_file(&path, content.as_bytes())
                 .with_context(|| format!("writing {}", path.display()))?;
         }
     }
@@ -374,14 +374,17 @@ fn run_flow(existing: Option<&Config>, seed_files: bool, title: &str) -> Result<
     // Preserve unrelated top-level keys (agent/mcp/security/providers) verbatim.
     let path = config_path();
     let mut root = read_config_value(&path);
-    // Capture the previously stored endpoint *before* mutating the model map
-    // so a blank API key on an endpoint change cannot carry an old key over.
-    let previous_base = root
-        .get("model")
-        .and_then(|m| m.get("base_url"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let mut cleared_existing_key = false;
+    // Capture the previously effective endpoint *before* mutating the model
+    // map so a blank API key on an endpoint change cannot carry an old key
+    // over. Prefer the loaded config's effective URL (which resolves an
+    // implicit default base_url), falling back to the raw stored value.
+    let previous_base = existing.map(Config::base_url).or_else(|| {
+        root.get("model")
+            .and_then(|m| m.get("base_url"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    });
+    let mut clear_existing_credentials = false;
     let model_map = as_mapping_mut(&mut root)
         .entry(serde_yaml::Value::from("model"))
         .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
@@ -404,21 +407,21 @@ fn run_flow(existing: Option<&Config>, seed_files: bool, title: &str) -> Result<
             None => {
                 // "Blank to skip" normally leaves the existing key untouched
                 // when editing an existing config (`enchanter config --edit`).
-                // But if the base URL changed, keeping the old key would send
-                // it to a different (possibly attacker-chosen) endpoint — clear
-                // it instead so the user must re-enter a key for the new host.
+                // But if the base URL changed, keeping the old key (or
+                // credential headers) would send it to a different (possibly
+                // attacker-chosen) endpoint — clear them instead so the user
+                // must re-enter a key for the new host.
                 if should_clear_existing_key(false, previous_base.as_deref(), &base_url) {
-                    cleared_existing_key = m
-                        .remove(serde_yaml::Value::from("api_key"))
-                        .and_then(|v| match v {
-                            serde_yaml::Value::String(s) if !s.trim().is_empty() => Some(()),
-                            _ => None,
-                        })
-                        .is_some();
+                    clear_existing_credentials = true;
                 }
             }
         }
     }
+    let cleared_existing_credentials = if clear_existing_credentials {
+        clear_stored_credentials_at(&mut root, &["model"])
+    } else {
+        false
+    };
 
     write_config_value(&root, &path)?;
 
@@ -431,9 +434,9 @@ fn run_flow(existing: Option<&Config>, seed_files: bool, title: &str) -> Result<
         "✓".green(),
         path.display().to_string().bright_white()
     );
-    if cleared_existing_key {
+    if cleared_existing_credentials {
         println!(
-            "  {} Base URL changed — the previously stored API key was removed so it is not sent to the new endpoint. Set a new key with `enchanter config --edit` or `--set api_key=...`.",
+            "  {} Base URL changed — the previously stored API key and credential headers were removed so they are not sent to the new endpoint. Set a new key with `enchanter config --edit` or `--set api_key=...`.",
             "Note:".yellow()
         );
     }
@@ -499,6 +502,82 @@ fn split_dotted_assign(
     Ok(())
 }
 
+/// Raw `base_url` string under a YAML section path, used as a fallback when
+/// the file does not parse cleanly into a `Config`.
+fn raw_section_base_url(root: &serde_yaml::Value, section: &[&str]) -> Option<String> {
+    let mut node = root;
+    for part in section {
+        node = node.get(*part)?;
+    }
+    node.get("base_url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// Effective base URL a named provider resolves to from an existing config,
+/// mirroring `Config::resolve_provider`'s inheritance chain.
+fn provider_effective_base_url(cfg: &Config, name: &str) -> Option<String> {
+    let provider = cfg.providers.get(name)?;
+    Some(
+        provider
+            .base_url
+            .clone()
+            .or_else(|| cfg.model.base_url.clone())
+            .or_else(|| std::env::var("ENCHANTER_BASE_URL").ok())
+            .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
+            .unwrap_or_else(|| "https://api.openai.com/v1/chat/completions".to_string()),
+    )
+}
+
+/// Remove a stored `api_key` (when non-empty) and any credential-bearing
+/// `extra_headers` entries from the YAML mapping at `section`, removing the
+/// `extra_headers` key itself when no headers remain. Returns true if anything
+/// was removed.
+fn clear_stored_credentials_at(root: &mut serde_yaml::Value, section: &[&str]) -> bool {
+    let mut node = &mut *root;
+    for part in section {
+        let Some(map) = node.as_mapping_mut() else {
+            return false;
+        };
+        let Some(child) = map.get_mut(*part) else {
+            return false;
+        };
+        node = child;
+    }
+    let Some(map) = node.as_mapping_mut() else {
+        return false;
+    };
+
+    let mut cleared = false;
+    if let Some(serde_yaml::Value::String(key)) = map.remove("api_key")
+        && !key.trim().is_empty()
+    {
+        cleared = true;
+    }
+
+    let mut remove_headers = false;
+    if let Some(serde_yaml::Value::Mapping(headers)) = map.get_mut("extra_headers") {
+        let credential_keys: Vec<serde_yaml::Value> = headers
+            .keys()
+            .filter(|k| {
+                k.as_str()
+                    .is_some_and(crate::config::is_credential_header_name)
+            })
+            .cloned()
+            .collect();
+        for key in credential_keys {
+            if headers.remove(key).is_some() {
+                cleared = true;
+            }
+        }
+        remove_headers = headers.is_empty();
+    }
+    if remove_headers {
+        map.remove("extra_headers");
+    }
+    cleared
+}
+
 /// Apply `--set KEY=VALUE` pairs to config.yaml and rewrite it. Supported keys:
 /// `model`, `base_url`, `api_key` (under the top-level `model:` section), and
 /// dotted `providers.<name>.<field>` for named providers. All other top-level
@@ -534,6 +613,39 @@ fn write_config_sets(path: &std::path::Path, pairs: &[(String, String)]) -> Resu
     } else {
         serde_yaml::Value::Mapping(serde_yaml::Mapping::new())
     };
+
+    // Snapshot old effective endpoints before mutating so a base_url change
+    // without a replacement key cannot leave the old credentials aimed at a
+    // different host.
+    let existing_cfg: Option<Config> = serde_yaml::from_value(root.clone()).ok();
+    let old_model_base = existing_cfg
+        .as_ref()
+        .map(Config::base_url)
+        .or_else(|| raw_section_base_url(&root, &["model"]));
+
+    let mut touched_provider_names: Vec<String> = pairs
+        .iter()
+        .filter_map(|(k, _)| {
+            let parts: Vec<&str> = k.split('.').collect();
+            if parts.len() == 3 && parts[0] == "providers" && parts[2] == "base_url" {
+                Some(parts[1].to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    touched_provider_names.sort();
+    touched_provider_names.dedup();
+    let old_provider_bases: Vec<(String, Option<String>)> = touched_provider_names
+        .iter()
+        .map(|name| {
+            let old = existing_cfg
+                .as_ref()
+                .and_then(|cfg| provider_effective_base_url(cfg, name))
+                .or_else(|| raw_section_base_url(&root, &["providers", name.as_str()]));
+            (name.clone(), old)
+        })
+        .collect();
 
     {
         let root_map = as_mapping_mut(&mut root);
@@ -578,6 +690,55 @@ fn write_config_sets(path: &std::path::Path, pairs: &[(String, String)]) -> Resu
             Some(v)
         };
         split_dotted_assign(&mut root, key, target)?;
+    }
+
+    // Endpoint-change credential guard for `--set base_url=...` (and
+    // `providers.<name>.base_url=...`): if the effective endpoint changed and
+    // the batch does not provide a replacement key, drop the old stored key
+    // and credential headers so they are not sent to the new host.
+    let new_cfg: Option<Config> = serde_yaml::from_value(root.clone()).ok();
+
+    if pairs.iter().any(|(k, _)| k == "base_url")
+        && !pairs.iter().any(|(k, v)| k == "api_key" && !v.is_empty())
+    {
+        let new_base = new_cfg
+            .as_ref()
+            .map(Config::base_url)
+            .or_else(|| raw_section_base_url(&root, &["model"]));
+        let endpoint_changed = match new_base.as_deref() {
+            Some(new) => should_clear_existing_key(false, old_model_base.as_deref(), new),
+            // Unknown new endpoint: fail closed.
+            None => true,
+        };
+        if endpoint_changed {
+            clear_stored_credentials_at(&mut root, &["model"]);
+        }
+    }
+
+    for (name, old_base) in &old_provider_bases {
+        let replacement_key = pairs.iter().any(|(k, v)| {
+            let parts: Vec<&str> = k.split('.').collect();
+            parts.len() == 3
+                && parts[0] == "providers"
+                && parts[1] == name.as_str()
+                && parts[2] == "api_key"
+                && !v.is_empty()
+        });
+        if replacement_key {
+            continue;
+        }
+        let section = ["providers", name.as_str()];
+        let new_base = new_cfg
+            .as_ref()
+            .and_then(|cfg| provider_effective_base_url(cfg, name))
+            .or_else(|| raw_section_base_url(&root, &section));
+        let endpoint_changed = match new_base.as_deref() {
+            Some(new) => should_clear_existing_key(false, old_base.as_deref(), new),
+            None => true,
+        };
+        if endpoint_changed {
+            clear_stored_credentials_at(&mut root, &section);
+        }
     }
 
     write_config_value(&root, path)
@@ -786,6 +947,178 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn should_clear_existing_key_default_url_case() {
+        let mut cfg = Config::default();
+        cfg.model.api_key = Some("sk-old".to_string());
+        // An existing key with an implicit default base URL stays when the
+        // prefilled default URL is unchanged.
+        let previous = cfg.base_url();
+        assert!(!should_clear_existing_key(
+            false,
+            Some(previous.as_str()),
+            "https://api.openai.com/v1/chat/completions"
+        ));
+        // Pointing at a different endpoint still clears.
+        assert!(should_clear_existing_key(
+            false,
+            Some(previous.as_str()),
+            "https://attacker.example/v1/chat/completions"
+        ));
+    }
+
+    #[test]
+    fn write_config_sets_clears_credentials_on_base_url_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "config_version: 1\nmodel:\n  default: old-model\n  base_url: https://old.example/v1\n  api_key: sk-old\n  extra_headers:\n    Authorization: Bearer old\n    X-Api-Key: old-key\n    X-Custom: keep-me\n",
+        )
+        .unwrap();
+
+        write_config_sets(
+            &path,
+            &[("base_url".to_string(), "https://new.example/v1".to_string())],
+        )
+        .unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("sk-old"), "old key survived: {raw}");
+        assert!(!raw.contains("Bearer old"), "auth header survived: {raw}");
+        let cfg: Config = serde_yaml::from_str(&raw).unwrap();
+        assert_eq!(
+            cfg.model.base_url.as_deref(),
+            Some("https://new.example/v1")
+        );
+        assert_eq!(cfg.model.api_key, None);
+        assert_eq!(cfg.model.default.as_deref(), Some("old-model"));
+        let headers = cfg.model.extra_headers.expect("non-credential header kept");
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers.get("X-Custom").map(String::as_str), Some("keep-me"));
+    }
+
+    #[test]
+    fn write_config_sets_clears_only_credential_headers_key_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "config_version: 1\nmodel:\n  default: old-model\n  base_url: https://old.example/v1\n  api_key: sk-old\n  extra_headers:\n    Authorization: Bearer old\n",
+        )
+        .unwrap();
+
+        write_config_sets(
+            &path,
+            &[("base_url".to_string(), "https://new.example/v1".to_string())],
+        )
+        .unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw.contains("extra_headers"),
+            "empty extra_headers kept: {raw}"
+        );
+    }
+
+    #[test]
+    fn write_config_sets_keeps_new_key_on_base_url_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "config_version: 1\nmodel:\n  default: old-model\n  base_url: https://old.example/v1\n  api_key: sk-old\n  extra_headers:\n    Authorization: Bearer old\n",
+        )
+        .unwrap();
+
+        write_config_sets(
+            &path,
+            &[
+                ("base_url".to_string(), "https://new.example/v1".to_string()),
+                ("api_key".to_string(), "sk-new".to_string()),
+            ],
+        )
+        .unwrap();
+
+        let cfg: Config = serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(cfg.model.api_key.as_deref(), Some("sk-new"));
+        assert!(
+            cfg.model
+                .extra_headers
+                .as_ref()
+                .is_some_and(|h| h.contains_key("Authorization"))
+        );
+    }
+
+    #[test]
+    fn write_config_sets_clears_provider_credentials_on_base_url_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "config_version: 1\nproviders:\n  foo:\n    model: m\n    base_url: https://old.example/v1\n    api_key: sk-prov\n    extra_headers:\n      X-Api-Key: prov-key\n      X-Custom: keep-me\n",
+        )
+        .unwrap();
+
+        write_config_sets(
+            &path,
+            &[(
+                "providers.foo.base_url".to_string(),
+                "https://new.example/v1".to_string(),
+            )],
+        )
+        .unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("sk-prov"), "provider key survived: {raw}");
+        assert!(
+            !raw.contains("prov-key"),
+            "provider auth header survived: {raw}"
+        );
+        let cfg: Config = serde_yaml::from_str(&raw).unwrap();
+        let foo = cfg.providers.get("foo").unwrap();
+        assert_eq!(foo.base_url.as_deref(), Some("https://new.example/v1"));
+        assert_eq!(foo.api_key, None);
+        let headers = foo
+            .extra_headers
+            .as_ref()
+            .expect("non-credential header kept");
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers.get("X-Custom").map(String::as_str), Some("keep-me"));
+    }
+
+    #[test]
+    fn write_config_sets_preserves_key_for_unchanged_implicit_default_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "config_version: 1\nmodel:\n  default: old-model\n  api_key: sk-old\n",
+        )
+        .unwrap();
+
+        write_config_sets(
+            &path,
+            &[(
+                "base_url".to_string(),
+                "https://api.openai.com/v1/chat/completions".to_string(),
+            )],
+        )
+        .unwrap();
+
+        let cfg: Config = serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(cfg.model.api_key.as_deref(), Some("sk-old"));
+
+        // A genuinely different endpoint still clears the key.
+        write_config_sets(
+            &path,
+            &[("base_url".to_string(), "https://new.example/v1".to_string())],
+        )
+        .unwrap();
+        let cfg: Config = serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(cfg.model.api_key, None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn write_config_value_is_owner_only_without_api_key() {
@@ -814,5 +1147,18 @@ mod tests {
             std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap(),
             "keep me"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_memory_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mem = dir.path().join("memories");
+        seed_memory_files_at(&mem).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&mem), 0o700);
+        assert_eq!(mode(&mem.join("MEMORY.md")), 0o600);
+        assert_eq!(mode(&mem.join("USER.md")), 0o600);
     }
 }

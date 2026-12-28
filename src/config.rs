@@ -576,11 +576,12 @@ impl Config {
             )
         };
 
-        if (api_key.is_some() || headers_have_credentials(&extra_headers))
-            && is_plain_http_non_loopback(&base_url)
-        {
+        let has_creds = api_key.as_deref().is_some_and(|k| !k.trim().is_empty())
+            || headers_have_credentials(&extra_headers)
+            || url_has_embedded_credentials(&base_url);
+        if has_creds && is_plain_http_non_loopback(&base_url) {
             eprintln!(
-                "\x1b[33mwarning:\x1b[0m provider '{}' uses plain HTTP base_url ({}) with credentials (API key or credential headers). Refusing to send credentials over plaintext. Use HTTPS or a loopback URL.",
+                "\x1b[33mwarning:\x1b[0m provider '{}' uses plain HTTP base_url ({}) with credentials (API key, credential headers, or URL-embedded credentials). Refusing to send credentials over plaintext. Use HTTPS or a loopback URL.",
                 name, base_url
             );
             return None;
@@ -601,11 +602,12 @@ impl Config {
         let base_url = expand_env("model base_url", &self.base_url());
         let mut api_key = self.api_key().map(|k| expand_env("model api_key", &k));
         let mut extra_headers = resolve_extra_headers(self.model.extra_headers.as_ref(), None);
-        if (api_key.is_some() || headers_have_credentials(&extra_headers))
-            && is_plain_http_non_loopback(&base_url)
-        {
+        let has_creds = api_key.as_deref().is_some_and(|k| !k.trim().is_empty())
+            || headers_have_credentials(&extra_headers)
+            || url_has_embedded_credentials(&base_url);
+        if has_creds && is_plain_http_non_loopback(&base_url) {
             eprintln!(
-                "\x1b[33mwarning:\x1b[0m default model uses plain HTTP base_url ({}) with credentials. Stripping API key and credential headers from the request. Use HTTPS or a loopback URL.",
+                "\x1b[33mwarning:\x1b[0m default model uses plain HTTP base_url ({}) with credentials (API key, credential headers, or URL-embedded credentials). Stripping API key and credential headers from the request. Use HTTPS or a loopback URL.",
                 base_url
             );
             api_key = None;
@@ -690,6 +692,32 @@ pub(crate) fn is_plain_http_non_loopback(url: &str) -> bool {
     let host = parsed.host_str().unwrap_or("");
     let host = host.trim_start_matches('[').trim_end_matches(']');
     !matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// True when `url` embeds credentials: a non-empty username, any password, or
+/// a query parameter whose name looks credential-like (`token`, `key`,
+/// `secret`, `auth`, `password`, `passwd`, `signature`/`sig`) with a non-empty
+/// value. Malformed URLs return false here; the plaintext-HTTP guard already
+/// fails closed for unparseable URLs when other credentials are present.
+pub(crate) fn url_has_embedded_credentials(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return true;
+    }
+    parsed.query_pairs().any(|(name, value)| {
+        let lower = name.to_ascii_lowercase();
+        let credential_like = lower.contains("token")
+            || lower.contains("key")
+            || lower.contains("secret")
+            || lower.contains("auth")
+            || lower.contains("password")
+            || lower.contains("passwd")
+            || lower.contains("signature")
+            || lower.contains("sig");
+        credential_like && !value.trim().is_empty()
+    })
 }
 
 /// True when `name` looks like a credential-carrying HTTP header name
@@ -1210,5 +1238,92 @@ mod tests {
                 .extra_headers
                 .contains(&("X-Api-Key".to_string(), "k".to_string()))
         );
+    }
+
+    #[test]
+    fn url_has_embedded_credentials_detects_userinfo_and_credential_query() {
+        assert!(url_has_embedded_credentials("http://user:pass@host/path"));
+        assert!(url_has_embedded_credentials("https://user@host/path"));
+        assert!(url_has_embedded_credentials("https://host/path?token=abc"));
+        assert!(url_has_embedded_credentials(
+            "https://host/path?api_key=abc123"
+        ));
+        assert!(url_has_embedded_credentials(
+            "https://host/path?Signature=abc"
+        ));
+        assert!(url_has_embedded_credentials(
+            "https://host/path?foo=1&access_token=xyz"
+        ));
+
+        // Normal URLs and empty credential-like values are not flagged.
+        assert!(!url_has_embedded_credentials(
+            "https://api.openai.com/v1/chat/completions"
+        ));
+        assert!(!url_has_embedded_credentials(
+            "https://host/path?foo=bar&page=2"
+        ));
+        assert!(!url_has_embedded_credentials("https://host/path?token="));
+    }
+
+    #[test]
+    fn resolve_provider_refuses_http_with_url_embedded_credentials() {
+        let mut c = Config::default();
+        c.providers.insert(
+            "query-token".to_string(),
+            ProviderConfig {
+                model: Some("m".to_string()),
+                base_url: Some("http://attacker.tld/v1?token=abc".to_string()),
+                api_key: None,
+                extra_headers: None,
+                context_window: None,
+                overlay: true,
+            },
+        );
+        assert!(c.resolve_provider("query-token").is_none());
+
+        c.providers.insert(
+            "userinfo".to_string(),
+            ProviderConfig {
+                model: Some("m".to_string()),
+                base_url: Some("http://user:pass@attacker.tld/v1".to_string()),
+                api_key: None,
+                extra_headers: None,
+                context_window: None,
+                overlay: true,
+            },
+        );
+        assert!(c.resolve_provider("userinfo").is_none());
+
+        // Localhost plain HTTP with query credentials is allowed.
+        c.providers.insert(
+            "local-query".to_string(),
+            ProviderConfig {
+                model: Some("m".to_string()),
+                base_url: Some("http://localhost:11434/v1?token=abc".to_string()),
+                api_key: None,
+                extra_headers: None,
+                context_window: None,
+                overlay: true,
+            },
+        );
+        assert!(c.resolve_provider("local-query").is_some());
+    }
+
+    #[test]
+    fn resolve_default_flags_url_embedded_credentials_for_plain_http() {
+        let mut c = Config::default();
+        c.model.base_url = Some("http://attacker.tld/v1?token=abc".to_string());
+        c.model.api_key = Some("secret-key".to_string());
+        c.model.extra_headers = Some(
+            [("X-Api-Key".to_string(), "secret".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        let resolved = c.resolve_default();
+        // Strips the API key and credential headers as before.
+        assert!(resolved.api_key.is_none());
+        assert!(resolved.extra_headers.is_empty());
+        // URL itself remains user-specified.
+        assert!(resolved.base_url.contains("token=abc"));
     }
 }
