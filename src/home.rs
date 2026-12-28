@@ -407,12 +407,18 @@ mod tests {
         let lock = dir.path().join("test.lock");
         let value = with_file_lock(&lock, || Ok(42)).unwrap();
         assert_eq!(value, 42);
-        assert!(lock.exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            assert!(lock.exists());
             let mode = std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+        }
+        #[cfg(not(unix))]
+        {
+            // Non-Unix fallback is a no-op lock wrapper; it does not create a
+            // lock file.
+            let _ = &lock;
         }
 
         let err: anyhow::Result<()> = with_file_lock(&lock, || anyhow::bail!("boom"));
