@@ -81,7 +81,7 @@ impl SkillsIndex {
             .filter_map(|e| e.ok())
         {
             if entry.file_name() == "SKILL.md"
-                && let Some(skill) = parse_skill_file(entry.path(), &skills_dir)
+                && let Some(skill) = parse_skill_file(entry.path(), &skills_dir, true)
             {
                 skills.push(skill);
             }
@@ -118,7 +118,7 @@ impl SkillsIndex {
                 );
                 continue;
             }
-            if let Some(skill) = parse_skill_file(entry.path(), dir)
+            if let Some(skill) = parse_skill_file(entry.path(), dir, false)
                 && !existing_names.contains(&skill.name)
             {
                 // Register the name as we go so two skills with the same name
@@ -167,12 +167,40 @@ impl SkillsIndex {
     }
 }
 
-fn parse_skill_file(path: &Path, skills_dir: &Path) -> Option<Skill> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > SKILL_FILE_MAX {
-        return None;
-    }
-    let content = std::fs::read_to_string(path).ok()?;
+fn parse_skill_file(path: &Path, skills_dir: &Path, allow_symlinks: bool) -> Option<Skill> {
+    let content = if allow_symlinks {
+        // Global discovery follows symlinks: resolve the path first, then open
+        // the resolved regular file through the bounded no-follow reader.
+        let resolved = std::fs::canonicalize(path).ok()?;
+        let parent = resolved.parent()?;
+        let name = resolved.file_name()?.to_str()?;
+        match home::read_regular_file_bounded(parent, name, SKILL_FILE_MAX) {
+            Ok(Some(c)) => c,
+            Ok(None) => return None,
+            Err(e) => {
+                eprintln!("warning: skipping skill {}: {}", path.display(), e);
+                return None;
+            }
+        }
+    } else {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = path.file_name()?.to_str()?;
+        match home::read_regular_file_bounded(parent, name, SKILL_FILE_MAX) {
+            Ok(Some(c)) => c,
+            Ok(None) => return None,
+            Err(e) => {
+                eprintln!(
+                    "warning: skipping project overlay skill {}: {}",
+                    path.display(),
+                    e
+                );
+                return None;
+            }
+        }
+    };
     let (frontmatter, body) = parse_frontmatter(&content);
 
     // Category from first path segment under skills_dir.

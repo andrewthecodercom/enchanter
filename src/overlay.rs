@@ -32,32 +32,20 @@ fn is_regular_file_no_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Validate that `path` is a regular, non-symlink file within `max_bytes`.
-fn check_overlay_file(path: &Path, max_bytes: u64) -> Result<()> {
-    let meta = std::fs::symlink_metadata(path)
-        .with_context(|| format!("reading metadata for {}", path.display()))?;
-    if !meta.file_type().is_file() {
-        anyhow::bail!(
-            "{} is not a regular file (symlinks are not allowed)",
-            path.display()
-        );
-    }
-    if meta.len() > max_bytes {
-        anyhow::bail!(
-            "{} is {} bytes, exceeding the {} byte limit",
-            path.display(),
-            meta.len(),
-            max_bytes
-        );
-    }
-    Ok(())
-}
-
 /// Read a project overlay file, refusing non-regular/symlink entries and files
-/// larger than `max_bytes`.
+/// larger than `max_bytes`. Reads through the shared bounded no-follow helper
+/// so validation and reading operate on the same file descriptor.
 fn read_overlay_file(path: &Path, max_bytes: u64) -> Result<String> {
-    check_overlay_file(path, max_bytes)?;
-    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("{} has an invalid file name", path.display()))?;
+    crate::home::read_regular_file_bounded(parent, name, max_bytes)?
+        .ok_or_else(|| anyhow::anyhow!("{} not found", path.display()))
 }
 
 fn warn_untrusted_overlay(path: &Path) {
@@ -206,14 +194,17 @@ pub fn load_config(overlay: Option<&Overlay>) -> Result<Config> {
             return Ok(global_config);
         }
         let path = ov.path.join("config.yaml");
-        if let Err(e) = check_overlay_file(&path, OVERLAY_FILE_MAX) {
-            eprintln!(
-                "\x1b[33mwarning:\x1b[0m skipping project overlay config.yaml: {}",
-                e
-            );
-            return Ok(global_config);
-        }
-        match Config::load_from(&path) {
+        let content = match read_overlay_file(&path, OVERLAY_FILE_MAX) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!(
+                    "\x1b[33mwarning:\x1b[0m skipping project overlay config.yaml: {}",
+                    e
+                );
+                return Ok(global_config);
+            }
+        };
+        match Config::from_yaml_str(&content) {
             Ok(project_config) => return Ok(merge_configs(&global_config, &project_config)),
             Err(e) => {
                 eprintln!(

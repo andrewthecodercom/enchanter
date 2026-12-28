@@ -5,6 +5,70 @@ All notable changes to enchanter are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.4] - 2026-12-28
+
+Integrity, concurrency, and runtime hardening from the remaining v0.9.2
+review findings (Wave 4b).
+
+### Fixed
+- **Transactional memory:** `MemoryStore::manage` stages summary/entry changes
+  and persists `SUMMARY.md` then `MEMORY.md` under a lock with best-effort
+  rollback on failure; add/remove/replace also restore in-memory state on save
+  failure.
+- **Bounded memory and knowledge prompts:** summaries are tail-truncated to
+  16k chars; USER/MEMORY prompt sections are capped at 8k chars each and the
+  knowledge prompt block at 16k chars (CLI/REPL display remains full).
+- **Oversized entries:** summary input is split into char/newline-safe chunks
+  and summarized chunk-by-chunk instead of bypassing the cap; any empty chunk
+  summary aborts before mutation.
+- **UTF-8-safe sessions:** session load, repair, truncation, and listing split
+  raw bytes so a crash cutting a multibyte UTF-8 sequence in the final line is
+  ignored on load and truncated on resume; corrupt middle lines still error
+  with line-number-only messages.
+- **Tool-call repair:** emits one tool result per call in call order, drops
+  duplicate results, and converts orphan tool results into non-tool history
+  notes; undo/retry reload live history from persisted entries and clear the
+  tool cache, removing synthetic compaction divergence.
+- **Knowledge overlay semantics:** forgetting an overlay-backed key removes
+  only the session override and restores a shadowed global entry; overlay-only
+  keys disappear from the session view; global deletion requires forgetting
+  the global entry.
+- **Cross-process stores:** `kstore.save()` merges global changes/deletions
+  against a load snapshot under an advisory lock; memory and knowledge writes
+  use owner-only locked files.
+- **Overlay reads:** overlay config/SOUL/knowledge/memory/skills reads use
+  `openat(O_NOFOLLOW)` + `fstat` + bounded read on the same descriptor to close
+  check-to-read races; oversized/non-regular/invalid-UTF-8 files are skipped.
+- **Web resume lifecycle:** resume marks status busy, syncs memory/kstore/model
+  back to shared state, clears busy on failure, and `/api/stop` reports
+  non-cancellable operations instead of falsely claiming stop.
+- **Web CSRF/UI:** state-changing requests require a same-origin Origin,
+  `Sec-Fetch-Site: same-origin|none`, or JSON content type; the UI gains a Stop
+  button, disables stale approval cards at turn end, and removes rejected retry
+  rows.
+- **MCP stdio hardening:** 4 MiB response-line cap, 10 MiB tool-result text
+  cap, Unix process-group termination, and failed reconnect attempts count
+  toward the restart budget.
+- **Daemon lifecycle:** cleanup runs only after connection drain/MCP shutdown/
+  summary/save and `stop` waits for the daemon process to exit; the spawn-lock
+  FD is marked close-on-exec before children start; PID verification no longer
+  accepts a bare `comm` substring; model switch precedes prompt rebuild; the
+  provider-queried context size is restored; `Usage` is emitted before `Done`
+  and failed turns emit neither.
+- **REPL/CLI:** turns recover the same session and keep running after timeout,
+  spawn failure, or join error (and CLI records `SessionEnd`); percentage
+  displays guard zero/overflow; session listings print full IDs; `memory`
+  prints full loaded memory; invalid `sessions <id>` exits non-zero.
+- **API edges:** usage objects with zero/missing prompt+completion fall back to
+  estimates even if total is set; obsolete RFC 850/asctime `Retry-After` dates
+  are parsed.
+
+### Changed
+- Updated README, `docs/security.md`, and recorder/config comments to match
+  shipped defaults (compaction enabled by default, per-loop `max_turns`,
+  sandbox scratch/device exceptions, web CSRF requirements, daemon session
+  reuse, and recording scope).
+
 ## [0.9.3] - 2026-12-27
 
 Hotfix release from the v0.9.2 follow-up code review.

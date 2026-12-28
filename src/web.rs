@@ -31,7 +31,7 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -367,11 +367,18 @@ fn host_is_allowed(state: &WebState, host_name: &str) -> bool {
 /// Middleware: reject missing/foreign Host headers, cross-site requests
 /// (Sec-Fetch-Site), and cross-origin requests whose Origin authority differs
 /// from the Host header. Protects against DNS rebinding and CSRF.
+///
+/// State-changing methods (POST/PUT/PATCH/DELETE) must additionally carry a
+/// same-origin signal: a valid Origin matching Host, `Sec-Fetch-Site:
+/// same-origin|none`, or an `application/json` Content-Type (cross-origin
+/// JSON triggers a CORS preflight, so browsers cannot send it without the
+/// server's consent). Requests with none of these are rejected.
 async fn host_origin_guard(
     State(state): State<Arc<WebState>>,
     request: Request,
     next: Next,
 ) -> Response {
+    let method = request.method().clone();
     let headers = request.headers();
     let Some(host_header) = headers
         .get(header::HOST)
@@ -387,12 +394,14 @@ async fn host_origin_guard(
     if !host_is_allowed(&state, &host_name) {
         return WebError::new(StatusCode::FORBIDDEN, "host not allowed").into_response();
     }
+    let mut same_origin_signal = false;
     if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         let site = site.trim().to_ascii_lowercase();
         if site != "same-origin" && site != "none" {
             return WebError::new(StatusCode::FORBIDDEN, "cross-site request denied")
                 .into_response();
         }
+        same_origin_signal = true;
     }
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
         let Some(origin_auth) = origin_authority(origin) else {
@@ -401,6 +410,23 @@ async fn host_origin_guard(
         if origin_auth != host_header {
             return WebError::new(StatusCode::FORBIDDEN, "origin not allowed").into_response();
         }
+        same_origin_signal = true;
+    }
+    let content_type_is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.trim()
+                .to_ascii_lowercase()
+                .starts_with("application/json")
+        })
+        .unwrap_or(false);
+    let is_state_changing = matches!(
+        method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    if is_state_changing && !same_origin_signal && !content_type_is_json {
+        return WebError::new(StatusCode::FORBIDDEN, "cross-site request denied").into_response();
     }
     next.run(request).await
 }
@@ -532,13 +558,8 @@ async fn set_snapshot_for(state: &WebState, agent: &AgentSession, busy: bool) {
     *state.snapshot.lock().await = v;
 }
 
-async fn snapshot_or_idle(state: &WebState) -> Value {
-    let saved = state.snapshot.lock().await.clone();
-    if !saved.is_null() {
-        return saved;
-    }
-    // Nothing has run yet and the agent is in transition.
-    let resolved = state.resolved.lock().await.clone();
+/// Minimal status object synthesized when no snapshot has been recorded yet.
+fn synthesized_status(state: &WebState, resolved: &ResolvedModel, busy: bool) -> Value {
     json!({
         "model": resolved.model,
         "base_url": resolved.base_url,
@@ -553,8 +574,31 @@ async fn snapshot_or_idle(state: &WebState) -> Value {
         "skill_count": state.skills.skills.len(),
         "max_turns": state.config.max_turns(),
         "soft_limit": state.config.soft_limit(),
-        "busy": true,
+        "busy": busy,
     })
+}
+
+async fn snapshot_or_idle(state: &WebState) -> Value {
+    let saved = state.snapshot.lock().await.clone();
+    if !saved.is_null() {
+        return saved;
+    }
+    // Nothing has run yet and the agent is in transition.
+    let resolved = state.resolved.lock().await.clone();
+    synthesized_status(state, &resolved, true)
+}
+
+/// Patch the cached status snapshot's busy flag, synthesizing a minimal
+/// snapshot from the resolved model if none exists yet (e.g. resume before
+/// any turn has run).
+async fn set_snapshot_busy(state: &WebState, busy: bool) {
+    let mut snap = state.snapshot.lock().await;
+    if let Some(o) = snap.as_object_mut() {
+        o.insert("busy".into(), json!(busy));
+        return;
+    }
+    let resolved = state.resolved.lock().await.clone();
+    *snap = synthesized_status(state, &resolved, busy);
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -744,6 +788,10 @@ async fn api_chat_resume(
         }
         sess.busy = true;
     }
+    // Reflect the in-progress resume in the cached status snapshot so
+    // /api/status reports busy:true while the session is loaded (resume is
+    // not cancellable — it has no abort sender).
+    set_snapshot_busy(&state, true).await;
     let memory = state.memory.lock().await.clone();
     let kstore = state.kstore.lock().await.clone();
     let resolved = state.resolved.lock().await.clone();
@@ -765,6 +813,7 @@ async fn api_chat_resume(
         Ok(agent) => agent,
         Err(_) => {
             state.session.lock().await.busy = false;
+            set_snapshot_busy(&state, false).await;
             return Err(WebError::new(
                 StatusCode::NOT_FOUND,
                 format!("session '{}' not found or unreadable", req.session_id),
@@ -777,6 +826,11 @@ async fn api_chat_resume(
     agent.start_mcp().await;
     let history = history_from_messages(&agent.messages);
     let status = status_json(&agent);
+    // Sync the shared stores from the resumed agent (which may have changed
+    // them during memory management/startup) before releasing busy.
+    *state.memory.lock().await = agent.memory.clone();
+    *state.kstore.lock().await = agent.kstore.clone();
+    *state.resolved.lock().await = agent.resolved.clone();
     {
         let mut sess = state.session.lock().await;
         sess.agent = Some(agent);
@@ -927,9 +981,16 @@ async fn api_stop(
             "message": "no conversation in flight"
         })));
     }
-    if let Some(tx) = sess.abort.take() {
-        let _ = tx.send(());
-    }
+    let Some(tx) = sess.abort.take() else {
+        // Resume (and other non-cancellable operations) set busy without an
+        // abort sender; do not claim the turn was stopped.
+        return Ok(Json(json!({
+            "ok": true,
+            "stopped": false,
+            "message": "operation in progress (not cancellable)"
+        })));
+    };
+    let _ = tx.send(());
     Ok(Json(json!({ "ok": true, "stopped": true })))
 }
 
@@ -1044,22 +1105,7 @@ async fn set_snapshot_idle(state: &WebState, status: Option<Value>) {
         o.insert("busy".into(), json!(false));
     } else {
         let resolved = state.resolved.lock().await.clone();
-        *snap = json!({
-            "model": resolved.model,
-            "base_url": resolved.base_url,
-            "api_key_set": resolved.api_key.is_some(),
-            "session_id": null,
-            "session_title": null,
-            "estimated_context_tokens": 0,
-            "context_budget": null,
-            "token_usage": { "prompt": 0, "completion": 0, "total": 0 },
-            "tool_count": 0,
-            "mcp_tool_count": 0,
-            "skill_count": state.skills.skills.len(),
-            "max_turns": state.config.max_turns(),
-            "soft_limit": state.config.soft_limit(),
-            "busy": false,
-        });
+        *snap = synthesized_status(state, &resolved, false);
     }
 }
 
@@ -1859,6 +1905,7 @@ mod tests {
                     .method("POST")
                     .uri("/api/stop")
                     .header("Host", "localhost")
+                    .header("Origin", "http://localhost")
                     .body(axum::body::Body::empty())
                     .unwrap(),
             )
@@ -1875,6 +1922,164 @@ mod tests {
         // Busy stays true until the turn task finishes unwinding.
         let sess = state.session.lock().await;
         assert!(sess.busy);
+    }
+
+    #[tokio::test]
+    async fn stop_without_abort_reports_not_cancellable() {
+        use tower::ServiceExt;
+
+        let state = test_state();
+        {
+            let mut sess = state.session.try_lock().unwrap();
+            sess.busy = true;
+            sess.abort = None;
+        }
+        let state = Arc::new(state);
+        let app = router(state.clone());
+
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/stop")
+                    .header("Host", "localhost")
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["stopped"], false);
+        assert_eq!(v["message"], "operation in progress (not cancellable)");
+        assert!(state.session.lock().await.busy);
+    }
+
+    #[tokio::test]
+    async fn csrf_requires_origin_or_json_for_state_changing_requests() {
+        use tower::ServiceExt;
+        let app = router(Arc::new(test_state()));
+
+        // POST with matching Host but no Origin / Sec-Fetch-Site / JSON
+        // content-type is rejected as cross-site.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/stop")
+                    .header("Host", "localhost")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"], "cross-site request denied");
+
+        // Valid Origin matching Host is accepted.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/stop")
+                    .header("Host", "localhost")
+                    .header("Origin", "http://localhost")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Sec-Fetch-Site: same-origin is accepted.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/stop")
+                    .header("Host", "localhost")
+                    .header("Sec-Fetch-Site", "same-origin")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // JSON content-type is accepted (cross-origin JSON requires preflight).
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/stop")
+                    .header("Host", "localhost")
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn snapshot_busy_flag_tracks_resume_state() {
+        let state = test_state();
+        // Null snapshot -> synthesized with the busy flag and resolved model.
+        set_snapshot_busy(&state, true).await;
+        let snap = state.snapshot.lock().await.clone();
+        assert_eq!(snap["busy"], true);
+        assert_eq!(snap["model"], "test-model");
+
+        // Existing snapshot is patched in place, preserving other fields.
+        *state.snapshot.lock().await = json!({
+            "model": "m",
+            "session_id": "s1",
+            "busy": true
+        });
+        set_snapshot_busy(&state, false).await;
+        let snap = state.snapshot.lock().await.clone();
+        assert_eq!(snap["busy"], false);
+        assert_eq!(snap["session_id"], "s1");
+        assert_eq!(snap["model"], "m");
+    }
+
+    #[tokio::test]
+    async fn resume_failure_clears_busy_and_restores_idle_snapshot() {
+        use tower::ServiceExt;
+
+        let state = Arc::new(test_state());
+        let app = router(state.clone());
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/chat/resume")
+                    .header("Host", "localhost")
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"session_id":"nonexistent-wave4b-session"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(!state.session.lock().await.busy);
+        let snap = state.snapshot.lock().await.clone();
+        assert_eq!(snap["busy"], false);
     }
 
     #[tokio::test]

@@ -9,11 +9,16 @@
 
 use std::io::{self, Write};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::agent::AgentSession;
+use crate::agent::{AgentSession, SessionOptions};
+use crate::config::{Config, ResolvedModel};
+use crate::kstore::KnowledgeStore;
+use crate::memory::MemoryStore;
 use crate::protocol::{ApprovalDecision, Event};
+use crate::skills::SkillsIndex;
+use crate::soul::Soul;
 use crate::status_bar;
 
 /// Per-event wait timeout for streaming replies.
@@ -44,6 +49,69 @@ enum StreamOutcome {
 /// Return the first 8 characters of a session ID (UTF-8 safe).
 pub(crate) fn short_session_id(id: &str) -> String {
     id.chars().take(8).collect()
+}
+
+/// Percentage of a context budget used, guarded against a zero budget and
+/// computed as u64 (matching status_bar::render_bar so overflow is reported
+/// rather than saturating).
+fn context_percentage(tokens: u64, budget: u64) -> u64 {
+    if budget == 0 {
+        0
+    } else {
+        ((tokens as f64 / budget as f64) * 100.0).round() as u64
+    }
+}
+
+/// Snapshot of the agent's construction inputs used to reopen the same session
+/// from disk after a background turn is aborted or fails.
+struct RecoveryContext {
+    session_id: String,
+    config: Config,
+    soul: Soul,
+    memory: MemoryStore,
+    kstore: KnowledgeStore,
+    skills: SkillsIndex,
+    resolved: ResolvedModel,
+    options: SessionOptions,
+}
+
+impl RecoveryContext {
+    fn capture(agent: &AgentSession) -> Self {
+        Self {
+            session_id: agent.session.id().to_string(),
+            config: agent.config.clone(),
+            soul: agent.soul.clone(),
+            memory: agent.memory.clone(),
+            kstore: agent.kstore.clone(),
+            skills: agent.skills.clone(),
+            resolved: agent.resolved.clone(),
+            options: SessionOptions {
+                no_stream: agent.no_stream,
+                no_tools: agent.no_tools,
+                system_override: agent.system_override.clone(),
+                session_name: None,
+            },
+        }
+    }
+
+    async fn resume(self) -> Result<AgentSession> {
+        let mut agent = AgentSession::resume(
+            self.config,
+            self.soul,
+            self.memory,
+            self.kstore,
+            self.skills,
+            self.resolved,
+            self.options,
+            &self.session_id,
+        )
+        .with_context(|| format!("resuming session '{}'", self.session_id))?;
+        if let Err(e) = agent.manage_memory().await {
+            eprintln!("memory management: {}", e);
+        }
+        agent.start_mcp().await;
+        Ok(agent)
+    }
 }
 
 /// Run the interactive REPL. Returns the agent session so the caller can
@@ -124,13 +192,19 @@ pub async fn run_repl(agent: AgentSession) -> Result<AgentSession> {
                 break;
             }
             Action::Retry => {
-                let returned = execute_turn(agent.take(), TurnInput::Retry).await?;
+                let (returned, error) = execute_turn(agent.take(), TurnInput::Retry).await?;
                 agent = Some(returned);
+                if let Some(error) = error {
+                    eprintln!("✗ {}", error);
+                }
             }
             Action::Send(msg) => {
                 let taken = agent.take();
-                let returned = execute_turn(taken, TurnInput::Send(&msg)).await?;
+                let (returned, error) = execute_turn(taken, TurnInput::Send(&msg)).await?;
                 agent = Some(returned);
+                if let Some(error) = error {
+                    eprintln!("✗ {}", error);
+                }
             }
         }
     }
@@ -143,35 +217,52 @@ pub async fn run_repl(agent: AgentSession) -> Result<AgentSession> {
 
 /// Run one spawned turn to completion and recover the agent.
 ///
-/// Returns an error (rather than leaving the REPL with no agent) if the turn
-/// cannot be spawned, times out, or the background task fails/panics.
-async fn execute_turn(agent: Option<AgentSession>, input: TurnInput<'_>) -> Result<AgentSession> {
+/// Returns `(agent, error)` so a spawn failure, timeout, or task failure still
+/// hands an agent back to the REPL (reopened from disk when the live agent was
+/// lost) and lets the caller print the error and keep going. Only an
+/// unrecoverable resume failure returns `Err`.
+async fn execute_turn(
+    agent: Option<AgentSession>,
+    input: TurnInput<'_>,
+) -> Result<(AgentSession, Option<String>)> {
     let Some(agent_session) = agent else {
         return Err(anyhow::anyhow!("agent session unavailable"));
     };
+    let recovery = RecoveryContext::capture(&agent_session);
     let (approval_tx, approval_rx) = tokio::sync::mpsc::unbounded_channel::<ApprovalDecision>();
     let spawned = match input {
-        TurnInput::Send(msg) => agent_session.chat_events_spawned_with_approval(
+        TurnInput::Send(msg) => agent_session.chat_events_spawned_with_approval_recover(
             msg,
             Some(approval_tx.clone()),
             Some(approval_rx),
         ),
-        TurnInput::Retry => agent_session
-            .retry_events_spawned_with_approval(Some(approval_tx.clone()), Some(approval_rx)),
+        TurnInput::Retry => agent_session.retry_events_spawned_with_approval_recover(
+            Some(approval_tx.clone()),
+            Some(approval_rx),
+        ),
     };
-    let (handle, mut rx) =
-        spawned.map_err(|e| anyhow::anyhow!("failed to start agent turn: {}", e))?;
+    let (handle, mut rx) = match spawned {
+        Ok(pair) => pair,
+        Err(failure) => {
+            let (returned, e) = *failure;
+            return Ok((returned, Some(format!("failed to start agent turn: {}", e))));
+        }
+    };
 
     let outcome = stream_events(&mut rx, approval_tx).await;
     match outcome {
         StreamOutcome::Timeout => {
             // Stop the background turn and wait for it to finish before
-            // returning, rather than leaving it running unobserved.
+            // reopening the session from disk so the REPL keeps its context.
             handle.abort();
             let _ = handle.await;
-            return Err(anyhow::anyhow!(
-                "agent response timed out after {}s",
-                STREAM_EVENT_TIMEOUT_SECS
+            let recovered = recovery.resume().await?;
+            return Ok((
+                recovered,
+                Some(format!(
+                    "agent response timed out after {}s",
+                    STREAM_EVENT_TIMEOUT_SECS
+                )),
             ));
         }
         StreamOutcome::AgentError(message) => {
@@ -181,9 +272,29 @@ async fn execute_turn(agent: Option<AgentSession>, input: TurnInput<'_>) -> Resu
     }
 
     match handle.await {
-        Ok(Ok(returned)) => Ok(returned),
-        Ok(Err(e)) => Err(anyhow::anyhow!("agent error: {}", e)),
-        Err(e) => Err(anyhow::anyhow!("agent task join error: {}", e)),
+        Ok(Ok(returned)) => Ok((returned, None)),
+        Ok(Err(e)) => {
+            let message = format!("agent error: {}", e);
+            match recovery.resume().await {
+                Ok(returned) => Ok((returned, Some(message))),
+                Err(recovery_err) => Err(anyhow::anyhow!(
+                    "{}; failed to recover session: {}",
+                    message,
+                    recovery_err
+                )),
+            }
+        }
+        Err(e) => {
+            let message = format!("agent task join error: {}", e);
+            match recovery.resume().await {
+                Ok(returned) => Ok((returned, Some(message))),
+                Err(recovery_err) => Err(anyhow::anyhow!(
+                    "{}; failed to recover session: {}",
+                    message,
+                    recovery_err
+                )),
+            }
+        }
     }
 }
 
@@ -380,7 +491,7 @@ fn handle_slash_command(cmd: &str, agent: &mut AgentSession) {
             );
             let budget = agent.context_budget();
             if let Some(b) = budget {
-                let pct = ((tokens as f64 / b as f64) * 100.0) as u8;
+                let pct = context_percentage(tokens, b);
                 println!(
                     "  context:  ~{} / {} ({}%)",
                     status_bar::fmt_tokens(tokens),
@@ -392,7 +503,7 @@ fn handle_slash_command(cmd: &str, agent: &mut AgentSession) {
             }
         }
         "/memory" => {
-            print!("{}", agent.memory.format_for_prompt());
+            print!("{}", agent.memory.format_for_display());
         }
         "/soul" => {
             println!("{}", agent.soul.content);
@@ -426,7 +537,7 @@ fn handle_slash_command(cmd: &str, agent: &mut AgentSession) {
             let tokens = agent.estimated_context_tokens();
             let budget = agent.context_budget();
             if let Some(b) = budget {
-                let pct = ((tokens as f64 / b as f64) * 100.0) as u8;
+                let pct = context_percentage(tokens, b);
                 println!(
                     "── context: ~{} / {} tokens ({}%) ──",
                     status_bar::fmt_tokens(tokens),
@@ -517,7 +628,7 @@ fn handle_slash_command(cmd: &str, agent: &mut AgentSession) {
                 } else {
                     println!("── sessions ──");
                     for s in &sessions {
-                        println!("  {}  {} msgs", short_session_id(&s.id), s.message_count);
+                        println!("  {}  {} msgs", s.id, s.message_count);
                     }
                 }
             }
@@ -560,5 +671,13 @@ mod tests {
         assert_eq!(short.chars().count(), 8);
         assert_eq!(short, "éééééééé");
         assert!(id.starts_with(&short));
+    }
+
+    #[test]
+    fn context_percentage_guards_zero_budget_and_uses_u64() {
+        assert_eq!(context_percentage(0, 0), 0);
+        assert_eq!(context_percentage(100, 0), 0);
+        assert_eq!(context_percentage(50, 200), 25);
+        assert_eq!(context_percentage(2_560_000, 1_000_000), 256);
     }
 }

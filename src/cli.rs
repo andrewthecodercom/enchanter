@@ -86,6 +86,12 @@ pub struct Args {
     #[arg(long, hide = true)]
     pub daemon_foreground: bool,
 
+    /// Internal: inherited daemon spawn-lock FD passed by the spawning CLI so
+    /// the daemon can mark it close-on-exec before starting child processes.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    #[arg(long, hide = true)]
+    pub daemon_lock_fd: Option<i32>,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -507,7 +513,21 @@ pub async fn run(args: Args) -> Result<()> {
         return result.map(|_| ());
     }
 
-    let mut agent = crate::repl::run_repl(agent).await?;
+    let repl_session_id = agent.session.id().to_string();
+    let mut agent = match crate::repl::run_repl(agent).await {
+        Ok(agent) => agent,
+        Err(e) => {
+            // The REPL failed unrecoverably (e.g. session recovery failed).
+            // Still record SessionEnd so the activity log is not left open.
+            activity_log::log(ActivityEvent::SessionEnd {
+                session_id: repl_session_id,
+                total_turns: 0,
+                total_tool_calls: 0,
+                duration_secs: session_start.elapsed().as_secs(),
+            });
+            return Err(e);
+        }
+    };
     agent.shutdown_mcp().await;
 
     // Exit summary
@@ -609,6 +629,9 @@ async fn handle_daemon_command(action: &DaemonAction, args: &Args) -> Result<()>
         DaemonAction::Start => {
             // If we're the spawned daemon child, run in foreground (block until done).
             if args.daemon_foreground {
+                // Mark the inherited spawn-lock FD close-on-exec before any
+                // child processes (MCP/exec) can inherit it.
+                crate::daemon::mark_lock_fd_cloexec(args.daemon_lock_fd);
                 crate::daemon::run_daemon(args.idle_timeout).await?;
                 return Ok(());
             }
@@ -767,27 +790,11 @@ async fn handle_command(
         }
         Commands::Memory => {
             println!("{}", "═══ MEMORY ═══".bright_cyan());
-            let user_entries: Vec<&String> = memory.all_user_entries().collect();
-            let memory_entries: Vec<&String> = memory.all_memory_entries().collect();
-            if memory_entries.is_empty() && user_entries.is_empty() {
+            let formatted = memory.format_for_display();
+            if formatted.is_empty() {
                 println!("(empty)");
             } else {
-                if !user_entries.is_empty() {
-                    println!("{}", "── USER ──".bright_blue());
-                    for entry in &user_entries {
-                        println!("  {}", entry.chars().take(100).collect::<String>());
-                    }
-                }
-                if !memory_entries.is_empty() {
-                    println!("{}", "── NOTES ──".bright_blue());
-                    for (i, entry) in memory_entries.iter().enumerate() {
-                        println!(
-                            "  [{}] {}",
-                            i + 1,
-                            entry.chars().take(100).collect::<String>()
-                        );
-                    }
-                }
+                println!("{}", formatted);
             }
         }
         Commands::Skills => {
@@ -945,12 +952,9 @@ async fn handle_command(
                         }
                     }
                 }
-                Err(e) => println!(
-                    "{} Session '{}' not found: {}",
-                    "Error:".red(),
-                    session_id,
-                    e
-                ),
+                Err(e) => {
+                    return Err(anyhow::anyhow!("session '{}' not found: {}", session_id, e));
+                }
             },
             None => {
                 let sessions = Session::list_all()?;
@@ -959,11 +963,9 @@ async fn handle_command(
                 } else {
                     println!("{}", "═══ SESSIONS ═══".bright_cyan());
                     for s in &sessions {
-                        let short_id = crate::repl::short_session_id(&s.id);
                         println!(
-                            "  {}{}  {} msgs, {}",
-                            short_id.bright_white(),
-                            "…".dimmed(),
+                            "  {}  {} msgs, {}",
+                            s.id.bright_white(),
                             format!("{}", s.message_count).bright_blue(),
                             format_bytes(s.file_size).dimmed()
                         );
@@ -1151,8 +1153,31 @@ mod tests {
             idle_timeout: None,
             record: None,
             daemon_foreground: false,
+            daemon_lock_fd: None,
             command: None,
         }
+    }
+
+    #[test]
+    fn daemon_spawn_args_parse_hidden_lock_fd() {
+        let args = Args::try_parse_from([
+            "enchanter",
+            "--idle-timeout=5",
+            "--daemon-lock-fd=7",
+            "--daemon-foreground",
+            "daemon",
+            "start",
+        ])
+        .unwrap();
+        assert_eq!(args.idle_timeout, Some(5));
+        assert_eq!(args.daemon_lock_fd, Some(7));
+        assert!(args.daemon_foreground);
+        assert!(matches!(
+            args.command,
+            Some(Commands::Daemon {
+                action: DaemonAction::Start
+            })
+        ));
     }
 
     #[test]

@@ -31,12 +31,28 @@ use std::path::{Path, PathBuf};
 use crate::api::{LlmClient, Message};
 use crate::config::MemoryConfig;
 use crate::home;
-use crate::summary::truncate_chars;
 
 const ENTRY_DELIMITER: &str = "\n§\n";
 
 /// Character budget for the text handed to the summarizer LLM in one call.
 const SUMMARIZE_INPUT_CHAR_CAP: usize = 12_000;
+
+/// Maximum characters retained in SUMMARY.md. Merging summaries is bounded to
+/// this cap by dropping the oldest (leading) text and keeping the most recent
+/// tail, marked with `SUMMARY_TRUNCATION_MARKER`.
+const MAX_SUMMARY_CHARS: usize = 16_000;
+
+/// Prefix added when a summary is tail-truncated to `MAX_SUMMARY_CHARS`.
+const SUMMARY_TRUNCATION_MARKER: &str = "… [earlier summary truncated]\n";
+
+/// Character budgets for prompt-injected USER and MEMORY entry lists. Together
+/// with the bounded summary these keep the memory prompt layer bounded even if
+/// many or very large entries accumulate.
+const MAX_USER_PROMPT_CHARS: usize = 8_000;
+const MAX_MEMORY_PROMPT_CHARS: usize = 8_000;
+
+/// Prefix added when prompt entry lists are tail-truncated.
+const PROMPT_TRUNCATION_MARKER: &str = "… [earlier entries truncated]\n";
 
 /// Maximum size (bytes) of an overlay MEMORY.md/USER.md accepted for reading.
 const OVERLAY_MEMORY_FILE_MAX: u64 = 1024 * 1024;
@@ -118,28 +134,14 @@ fn write_private_file_temp(tmp_path: &Path, target: &Path, content: &str) -> std
 /// Read a project overlay MEMORY.md/USER.md only when it is a regular,
 /// non-symlink file within the size cap. Warns and returns None otherwise.
 fn read_overlay_memory_file(path: &Path) -> Option<String> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(_) => return None,
-    };
-    if !meta.file_type().is_file() {
-        eprintln!(
-            "warning: skipping project overlay file {} (not a regular file)",
-            path.display()
-        );
-        return None;
-    }
-    if meta.len() > OVERLAY_MEMORY_FILE_MAX {
-        eprintln!(
-            "warning: skipping project overlay file {} ({} bytes exceeds {} byte limit)",
-            path.display(),
-            meta.len(),
-            OVERLAY_MEMORY_FILE_MAX
-        );
-        return None;
-    }
-    match std::fs::read_to_string(path) {
-        Ok(content) => Some(content),
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name()?.to_str()?;
+    match home::read_regular_file_bounded(parent, name, OVERLAY_MEMORY_FILE_MAX) {
+        Ok(Some(content)) => Some(content),
+        Ok(None) => None,
         Err(e) => {
             eprintln!(
                 "warning: skipping project overlay file {}: {}",
@@ -151,50 +153,75 @@ fn read_overlay_memory_file(path: &Path) -> Option<String> {
     }
 }
 
-/// How many of the leading `entries` fit within `budget` characters when
-/// joined with the "\n---\n" separator (5 chars per join). Returns a count in
-/// `0..=entries.len()`; the caller decides how to handle 0 (a single entry
-/// larger than the whole budget).
-#[allow(dead_code)]
-fn split_at_char_budget(entries: &[String], budget: usize) -> usize {
-    let mut used = 0usize;
-    for (i, entry) in entries.iter().enumerate() {
-        used += entry.chars().count();
-        if i > 0 {
-            used += 5; // "\n---\n" separator
-        }
-        if used > budget {
-            return i;
-        }
+/// Bound a summary to `MAX_SUMMARY_CHARS` characters, keeping the most recent
+/// (tail) text on a char boundary and marking the dropped prefix.
+fn bound_summary(summary: &str) -> String {
+    let total = summary.chars().count();
+    if total <= MAX_SUMMARY_CHARS {
+        return summary.to_string();
     }
-    entries.len()
+    let marker_chars = SUMMARY_TRUNCATION_MARKER.chars().count();
+    let keep = MAX_SUMMARY_CHARS.saturating_sub(marker_chars);
+    let skip = total - keep;
+    let tail: String = summary.chars().skip(skip).collect();
+    format!("{SUMMARY_TRUNCATION_MARKER}{tail}")
 }
 
-/// Partition `entries` into `(to_summarize, kept)` without truncating or
-/// dropping any entry. An entry is added to `to_summarize` greedily iff its own
-/// length is within `budget` AND appending it (with the 5-char "\n---\n"
-/// separator) keeps the accumulated total within `budget`. Every other entry —
-/// including any single entry larger than the whole budget — is preserved in
-/// `kept`.
-fn partition_for_summary(entries: &[String], budget: usize) -> (Vec<String>, Vec<String>) {
-    let mut to_summarize = Vec::new();
-    let mut kept = Vec::new();
-    let mut used = 0usize;
-    for entry in entries {
-        let len = entry.chars().count();
-        if len > budget {
-            kept.push(entry.clone());
-            continue;
-        }
-        let sep = if to_summarize.is_empty() { 0 } else { 5 };
-        if used + sep + len <= budget {
-            used += sep + len;
-            to_summarize.push(entry.clone());
-        } else {
-            kept.push(entry.clone());
-        }
+/// Merge an existing summary with a newly generated one, keeping the most
+/// recent text within `MAX_SUMMARY_CHARS`.
+fn merge_summary(existing: Option<&str>, addition: &str) -> String {
+    let addition = addition.trim();
+    let combined = match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(existing) => format!("{existing}\n\n{addition}"),
+        None => addition.to_string(),
+    };
+    bound_summary(&combined)
+}
+
+/// Bound a prompt entry list to `max_chars`, keeping the newest (tail) entries
+/// on a char boundary and marking the dropped prefix.
+fn bound_prompt_entries(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
     }
-    (to_summarize, kept)
+    let marker_chars = PROMPT_TRUNCATION_MARKER.chars().count();
+    let keep = max_chars.saturating_sub(marker_chars);
+    let skip = total - keep;
+    let tail: String = text.chars().skip(skip).collect();
+    format!("{PROMPT_TRUNCATION_MARKER}{tail}")
+}
+
+/// Split `text` into chunks of at most `max_chars` characters on char
+/// boundaries, preferring newline boundaries near the cut. Concatenating the
+/// returned chunks yields `text` unchanged.
+fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
+    if max_chars == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.chars().count() <= max_chars {
+            chunks.push(rest.to_string());
+            break;
+        }
+        let mut end_byte = 0usize;
+        for (count, (i, ch)) in rest.char_indices().enumerate() {
+            if count == max_chars {
+                break;
+            }
+            end_byte = i + ch.len_utf8();
+        }
+        let candidate = &rest[..end_byte];
+        let split_end = match candidate.rfind('\n') {
+            Some(pos) if pos > 0 => pos + 1,
+            _ => end_byte,
+        };
+        chunks.push(rest[..split_end].to_string());
+        rest = &rest[split_end..];
+    }
+    chunks
 }
 
 #[derive(Debug, Clone, Default)]
@@ -240,7 +267,7 @@ impl MemoryStore {
             if trimmed.is_empty() {
                 None
             } else {
-                Some(trimmed)
+                Some(bound_summary(&trimmed))
             }
         } else {
             None
@@ -270,14 +297,24 @@ impl MemoryStore {
 
     #[allow(dead_code)]
     pub fn add_memory(&mut self, entry: String) -> Result<()> {
+        let previous = self.memory_entries.clone();
         self.memory_entries.push(entry);
-        self.save_memory()
+        if let Err(e) = self.save_memory() {
+            self.memory_entries = previous;
+            return Err(e);
+        }
+        Ok(())
     }
 
     #[allow(dead_code)]
     pub fn add_user(&mut self, entry: String) -> Result<()> {
+        let previous = self.user_entries.clone();
         self.user_entries.push(entry);
-        self.save_user()
+        if let Err(e) = self.save_user() {
+            self.user_entries = previous;
+            return Err(e);
+        }
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -285,6 +322,8 @@ impl MemoryStore {
         if substring.is_empty() {
             anyhow::bail!("memory remove requires a non-empty substring");
         }
+        let previous_global = self.memory_entries.clone();
+        let previous_overlay = self.overlay_memory_entries.clone();
         let before_global = self.memory_entries.len();
         self.memory_entries.retain(|e| !e.contains(substring));
         let global_removed = self.memory_entries.len() < before_global;
@@ -292,8 +331,10 @@ impl MemoryStore {
         self.overlay_memory_entries
             .retain(|e| !e.contains(substring));
         let overlay_removed = self.overlay_memory_entries.len() < before_overlay;
-        if global_removed {
-            self.save_memory()?;
+        if global_removed && let Err(e) = self.save_memory() {
+            self.memory_entries = previous_global;
+            self.overlay_memory_entries = previous_overlay;
+            return Err(e);
         }
         Ok(global_removed || overlay_removed)
     }
@@ -303,6 +344,8 @@ impl MemoryStore {
         if old_text.is_empty() {
             anyhow::bail!("memory replace requires non-empty old text");
         }
+        let previous_global = self.memory_entries.clone();
+        let previous_overlay = self.overlay_memory_entries.clone();
         let mut global_changed = false;
         for entry in &mut self.memory_entries {
             if entry.contains(old_text) {
@@ -317,8 +360,10 @@ impl MemoryStore {
                 overlay_changed = true;
             }
         }
-        if global_changed {
-            self.save_memory()?;
+        if global_changed && let Err(e) = self.save_memory() {
+            self.memory_entries = previous_global;
+            self.overlay_memory_entries = previous_overlay;
+            return Err(e);
         }
         Ok(global_changed || overlay_changed)
     }
@@ -327,31 +372,66 @@ impl MemoryStore {
     fn save_memory(&self) -> Result<()> {
         let mem_dir = memory_dir();
         ensure_private_dir(&mem_dir)?;
+        let lock_path = mem_dir.join(".memory.lock");
         let content = Self::serialize_entries(&self.memory_entries);
-        write_private_file(&mem_dir.join("MEMORY.md"), &content).context("writing MEMORY.md")
+        home::with_file_lock(&lock_path, || {
+            write_private_file(&mem_dir.join("MEMORY.md"), &content).context("writing MEMORY.md")
+        })
     }
 
     #[allow(dead_code)]
     fn save_user(&self) -> Result<()> {
         let mem_dir = memory_dir();
         ensure_private_dir(&mem_dir)?;
+        let lock_path = mem_dir.join(".memory.lock");
         let content = Self::serialize_entries(&self.user_entries);
-        write_private_file(&mem_dir.join("USER.md"), &content).context("writing USER.md")
+        home::with_file_lock(&lock_path, || {
+            write_private_file(&mem_dir.join("USER.md"), &content).context("writing USER.md")
+        })
     }
 
-    fn save_summary(&self) -> Result<()> {
-        let mem_dir = memory_dir();
-        ensure_private_dir(&mem_dir)?;
-        if let Some(summary) = &self.summary {
-            write_private_file(&mem_dir.join("SUMMARY.md"), summary).context("writing SUMMARY.md")
-        } else {
-            // Remove SUMMARY.md if summary is None
-            let path = mem_dir.join("SUMMARY.md");
-            if path.exists() {
-                std::fs::remove_file(path).context("removing SUMMARY.md")?;
+    /// Persist a new summary and entry list transactionally: write SUMMARY.md
+    /// first, then MEMORY.md. On any failure, best-effort restore the previous
+    /// contents of both files and return the error.
+    fn write_manage_transaction(mem_dir: &Path, summary: &str, entries: &[String]) -> Result<()> {
+        ensure_private_dir(mem_dir)?;
+        let lock_path = mem_dir.join(".memory.lock");
+        home::with_file_lock(&lock_path, || {
+            let summary_path = mem_dir.join("SUMMARY.md");
+            let memory_path = mem_dir.join("MEMORY.md");
+            let prev_summary = std::fs::read_to_string(&summary_path).ok();
+            let prev_memory = std::fs::read_to_string(&memory_path).ok();
+            let memory_content = Self::serialize_entries(entries);
+            let bounded_summary = bound_summary(summary);
+
+            let result = (|| -> Result<()> {
+                write_private_file(&summary_path, &bounded_summary)
+                    .context("writing SUMMARY.md")?;
+                write_private_file(&memory_path, &memory_content).context("writing MEMORY.md")?;
+                Ok(())
+            })();
+
+            if let Err(e) = result {
+                match prev_summary {
+                    Some(content) => {
+                        let _ = write_private_file(&summary_path, &content);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&summary_path);
+                    }
+                }
+                match prev_memory {
+                    Some(content) => {
+                        let _ = write_private_file(&memory_path, &content);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&memory_path);
+                    }
+                }
+                return Err(e);
             }
             Ok(())
-        }
+        })
     }
 
     /// Merge project overlay memories from a directory.
@@ -411,61 +491,42 @@ impl MemoryStore {
         let old_entries: Vec<String> = self.memory_entries[..split_point].to_vec();
         let recent_entries: Vec<String> = self.memory_entries[split_point..].to_vec();
 
-        // The summarizer input is capped (see summarize_entries). Only feed it
-        // entries that fit under the cap; keep the remainder as regular
-        // entries. Unlike a truncating split, every oversized entry lands in
-        // `kept`, so nothing is dropped without being summarized.
-        let (to_summarize, kept) = partition_for_summary(&old_entries, SUMMARIZE_INPUT_CHAR_CAP);
-        if to_summarize.is_empty() {
-            // Nothing can be summarized safely — leave memory untouched.
-            return Ok(());
-        }
-
-        let new_summary = self.summarize_entries(client, &to_summarize).await?;
+        // Summarize all overflow entries. Oversized entries are chunked by
+        // `summarize_entries` instead of being kept, so no entry bypasses the
+        // cap and prevents memory from shrinking.
+        let new_summary = self.summarize_entries(client, &old_entries).await?;
         if new_summary.trim().is_empty() {
             anyhow::bail!(
                 "memory summarizer returned an empty summary; keeping existing memory entries"
             );
         }
 
-        // Merge with existing summary
-        let merged_summary = match &self.summary {
-            Some(existing) => {
-                format!(
-                    "PAST SUMMARY:\n{}\n\nADDITIONAL SUMMARY:\n{}",
-                    existing, new_summary
-                )
-            }
-            None => new_summary,
-        };
-
-        // Entries that didn't fit the summarizer input stay in the list.
-        let mut remaining = kept;
-        remaining.extend(recent_entries);
-
-        self.summary = Some(merged_summary);
-        self.memory_entries = remaining;
+        // Merge with existing summary, bounded to MAX_SUMMARY_CHARS.
+        let merged_summary = merge_summary(self.summary.as_deref(), &new_summary);
 
         // Persist both the summary and the trimmed entry list — without saving
         // the entries here, the summarized entries would resurrect on the next
-        // load and get folded into the summary again.
-        self.save_summary()?;
-        self.save_memory()?;
+        // load and get folded into the summary again. Mutate `self` only after
+        // both files persist successfully; on error, the previous files are
+        // restored best-effort and `self` stays unchanged.
+        let mem_dir = memory_dir();
+        Self::write_manage_transaction(&mem_dir, &merged_summary, &recent_entries)?;
+
+        self.summary = Some(merged_summary);
+        self.memory_entries = recent_entries;
 
         Ok(())
     }
 
-    /// Summarize a list of memory entries using the LLM.
+    /// Summarize a list of memory entries using the LLM. Large inputs are
+    /// split into bounded chunks (on char/newline boundaries) and summarized
+    /// chunk-by-chunk; any empty chunk summary aborts before mutating.
     async fn summarize_entries(&self, client: &LlmClient, entries: &[String]) -> Result<String> {
         let entries_text = entries.join("\n---\n");
-
-        // Truncate if very long to avoid token limits.
-        // Use truncate_chars to avoid UTF-8 boundary panics on multi-byte chars.
-        let truncated = if entries_text.chars().count() > SUMMARIZE_INPUT_CHAR_CAP {
-            truncate_chars(&entries_text, SUMMARIZE_INPUT_CHAR_CAP)
-        } else {
-            entries_text
-        };
+        let chunks = chunk_text(&entries_text, SUMMARIZE_INPUT_CHAR_CAP);
+        if chunks.is_empty() {
+            anyhow::bail!("memory summarizer received no entries");
+        }
 
         let system_prompt = "You are a memory condenser. Your job is to summarize \
             memory entries into a concise, dense form. Preserve key facts, decisions, \
@@ -473,29 +534,51 @@ impl MemoryStore {
             and anything that won't matter later. Output a single condensed summary paragraph, \
             not a list. Be brief but information-dense.";
 
-        let user_prompt = format!(
-            "Summarize these memory entries into a dense, concise summary. \
-            Focus on durable facts and decisions.\n\n{}",
-            truncated
-        );
+        let mut summaries = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let user_prompt = format!(
+                "Summarize these memory entries into a dense, concise summary. \
+                Focus on durable facts and decisions.\n\n{}",
+                chunk
+            );
+            let messages = vec![Message::system(system_prompt), Message::user(&user_prompt)];
 
-        let messages = vec![Message::system(system_prompt), Message::user(&user_prompt)];
+            // Use non-streaming for summarization — we don't need to display it
+            let result = client
+                .chat(&messages, None, &crate::config::RetryConfig::default())
+                .await?;
+            let summary = result.content.unwrap_or_default();
+            if summary.trim().is_empty() {
+                anyhow::bail!(
+                    "memory summarizer returned an empty summary chunk; keeping existing memory entries"
+                );
+            }
+            summaries.push(summary.trim().to_string());
+        }
 
-        // Use non-streaming for summarization — we don't need to display it
-        let result = client
-            .chat(&messages, None, &crate::config::RetryConfig::default())
-            .await?;
-
-        Ok(result.content.unwrap_or_default())
+        Ok(summaries.join("\n\n"))
     }
 
+    /// Format memory for injection into the system prompt, with bounded USER
+    /// and MEMORY entry sections (summary is already bounded at load/merge) so
+    /// the prompt layer cannot grow without limit.
     pub fn format_for_prompt(&self) -> String {
+        self.format_sections(MAX_USER_PROMPT_CHARS, MAX_MEMORY_PROMPT_CHARS)
+    }
+
+    /// Full, unbounded formatting for user-facing display commands (CLI/REPL).
+    pub fn format_for_display(&self) -> String {
+        self.format_sections(usize::MAX, usize::MAX)
+    }
+
+    fn format_sections(&self, user_cap: usize, memory_cap: usize) -> String {
         let mut parts = Vec::new();
 
         let user_entries: Vec<&String> = self.all_user_entries().collect();
         if !user_entries.is_empty() {
             let joined: Vec<&str> = user_entries.iter().map(|s| s.as_str()).collect();
-            parts.push(format!("═══ USER PROFILE ═══\n{}", joined.join("\n---\n")));
+            let body = bound_prompt_entries(&joined.join("\n---\n"), user_cap);
+            parts.push(format!("═══ USER PROFILE ═══\n{}", body));
         }
 
         if let Some(summary) = &self.summary {
@@ -505,7 +588,8 @@ impl MemoryStore {
         let memory_entries: Vec<&String> = self.all_memory_entries().collect();
         if !memory_entries.is_empty() {
             let joined: Vec<&str> = memory_entries.iter().map(|s| s.as_str()).collect();
-            parts.push(format!("═══ MEMORY ═══\n{}", joined.join("\n---\n")));
+            let body = bound_prompt_entries(&joined.join("\n---\n"), memory_cap);
+            parts.push(format!("═══ MEMORY ═══\n{}", body));
         }
 
         parts.join("\n\n")
@@ -603,20 +687,132 @@ mod tests {
     }
 
     #[test]
-    fn split_at_char_budget_fits() {
-        // All entries fit under the budget.
-        let entries: Vec<String> = (0..5).map(|i| format!("entry {}", i)).collect();
-        assert_eq!(split_at_char_budget(&entries, 1000), 5);
+    fn repeated_summary_merges_stay_bounded_and_keep_recent_text() {
+        let mut summary: Option<String> = None;
+        for i in 0..50 {
+            let addition = format!("recent-marker-{i}: {}", "a".repeat(2_000));
+            summary = Some(merge_summary(summary.as_deref(), &addition));
+            assert!(summary.as_ref().unwrap().chars().count() <= MAX_SUMMARY_CHARS);
+        }
+        let final_summary = summary.unwrap();
+        assert!(final_summary.starts_with(SUMMARY_TRUNCATION_MARKER));
+        assert!(final_summary.contains("recent-marker-49"));
+        assert!(!final_summary.contains("recent-marker-0:"));
     }
 
     #[test]
-    fn split_at_char_budget_cuts_at_limit() {
-        // Each entry is 10 chars; joined with "\n---\n" (5) → 10, 25, 40, ...
-        let entries: Vec<String> = (0..4).map(|_| "0123456789".to_string()).collect();
-        // budget 30 → first two fit (10, then 10+5+10=25), third exceeds (40)
-        assert_eq!(split_at_char_budget(&entries, 30), 2);
-        // budget 9 → not even the first fits
-        assert_eq!(split_at_char_budget(&entries, 9), 0);
+    fn bound_summary_handles_multibyte_tail() {
+        let summary = "😀".repeat(MAX_SUMMARY_CHARS + 100);
+        let bounded = bound_summary(&summary);
+        assert_eq!(bounded.chars().count(), MAX_SUMMARY_CHARS);
+        assert!(bounded.starts_with(SUMMARY_TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn prompt_memory_sections_are_bounded_but_display_is_full() {
+        let store = MemoryStore {
+            user_entries: vec!["u".repeat(MAX_USER_PROMPT_CHARS + 500)],
+            memory_entries: (0..100)
+                .map(|i| format!("entry-{i:03}: {}", "m".repeat(200)))
+                .collect(),
+            summary: Some("summary".to_string()),
+            ..Default::default()
+        };
+        let prompt = store.format_for_prompt();
+        assert!(prompt.contains("USER PROFILE"));
+        assert!(prompt.contains("MEMORY SUMMARY"));
+        assert!(prompt.contains("entry-099"));
+        assert!(prompt.contains(PROMPT_TRUNCATION_MARKER));
+        let user_body_end = prompt.find("\n\n═══ MEMORY SUMMARY").unwrap();
+        let user_section = &prompt[..user_body_end];
+        assert!(
+            user_section.chars().count() <= MAX_USER_PROMPT_CHARS + "═══ USER PROFILE ═══\n".len()
+        );
+        let memory_section = prompt.rsplit("\n\n═══ MEMORY ═══\n").next().unwrap();
+        assert!(memory_section.chars().count() <= MAX_MEMORY_PROMPT_CHARS);
+
+        let display = store.format_for_display();
+        assert!(display.contains("entry-000"));
+        assert!(display.contains("entry-099"));
+        assert!(!display.contains(PROMPT_TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn chunk_text_splits_on_char_boundaries_and_preserves_text() {
+        let text = "abc你好\nsecond line\n😀😃😄 end".repeat(20);
+        let chunks = chunk_text(&text, 17);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= 17);
+            assert!(!chunk.is_empty());
+        }
+        assert_eq!(chunks.concat(), text);
+    }
+
+    #[test]
+    fn chunk_text_handles_single_oversized_entry() {
+        let huge = "你".repeat(SUMMARIZE_INPUT_CHAR_CAP + 500);
+        let chunks = chunk_text(&huge, SUMMARIZE_INPUT_CHAR_CAP);
+        assert_eq!(chunks.len(), 2);
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.chars().count() <= SUMMARIZE_INPUT_CHAR_CAP)
+        );
+        assert_eq!(chunks.concat(), huge);
+    }
+
+    #[test]
+    fn chunk_text_prefers_newline_boundaries() {
+        let text = format!("{}\n{}", "a".repeat(5), "b".repeat(5));
+        let chunks = chunk_text(&text, 8);
+        assert_eq!(chunks, vec!["aaaaa\n".to_string(), "bbbbb".to_string()]);
+    }
+
+    #[test]
+    fn write_manage_transaction_rolls_back_summary_on_memory_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_dir = dir.path().join("memories");
+        std::fs::create_dir_all(&mem_dir).unwrap();
+        std::fs::write(mem_dir.join("SUMMARY.md"), "old summary").unwrap();
+        // Make MEMORY.md a non-empty directory so the atomic rename onto it
+        // fails after SUMMARY.md has already been written.
+        let memory_dir_target = mem_dir.join("MEMORY.md");
+        std::fs::create_dir(&memory_dir_target).unwrap();
+        std::fs::write(memory_dir_target.join("blocker"), "x").unwrap();
+
+        let err =
+            MemoryStore::write_manage_transaction(&mem_dir, "new summary", &["recent".to_string()]);
+        assert!(err.is_err());
+        assert_eq!(
+            std::fs::read_to_string(mem_dir.join("SUMMARY.md")).unwrap(),
+            "old summary"
+        );
+        assert!(memory_dir_target.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(memory_dir_target.join("blocker")).unwrap(),
+            "x"
+        );
+    }
+
+    #[test]
+    fn write_manage_transaction_persists_summary_and_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_dir = dir.path().join("memories");
+        MemoryStore::write_manage_transaction(
+            &mem_dir,
+            "fresh summary",
+            &["entry one".to_string(), "entry two".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(mem_dir.join("SUMMARY.md")).unwrap(),
+            "fresh summary"
+        );
+        let entries = MemoryStore::parse_entries(
+            &std::fs::read_to_string(mem_dir.join("MEMORY.md")).unwrap(),
+        );
+        assert_eq!(entries, vec!["entry one", "entry two"]);
     }
 
     #[test]
@@ -638,30 +834,6 @@ mod tests {
         let serialized = MemoryStore::serialize_entries(&store.memory_entries);
         assert!(serialized.contains("global fact"));
         assert!(!serialized.contains("project fact"));
-    }
-
-    #[test]
-    fn partition_for_summary_keeps_oversized_entry() {
-        let oversized = "x".repeat(100);
-        let entries = vec![
-            "short".to_string(),
-            oversized.clone(),
-            "0123456789".to_string(),
-        ];
-        let (to_summarize, kept) = partition_for_summary(&entries, 30);
-        assert_eq!(
-            to_summarize,
-            vec!["short".to_string(), "0123456789".to_string()]
-        );
-        assert_eq!(kept, vec![oversized]);
-    }
-
-    #[test]
-    fn partition_for_summary_with_no_room_keeps_everything() {
-        let entries = vec!["abc".to_string(), "def".to_string()];
-        let (to_summarize, kept) = partition_for_summary(&entries, 2);
-        assert!(to_summarize.is_empty());
-        assert_eq!(kept, entries);
     }
 
     #[test]

@@ -448,10 +448,12 @@ pub async fn run_daemon(idle_timeout_mins: Option<u64>) -> Result<()> {
         }
     }
 
-    // Graceful shutdown: remove our socket/PID promptly, then let in-flight
-    // connections finish (bounded) so the agent is handed back for cleanup.
+    // Graceful shutdown: stop accepting connections, drain in-flight
+    // connections (bounded), and only then remove our socket/PID files. The
+    // cleanup guard still covers early errors; deferring the explicit cleanup
+    // until after shutdown work means a restart cannot see a missing socket
+    // while the old process still holds the spawn lock.
     eprintln!("Shutting down daemon...");
-    cleanup_guard.cleanup();
     drop(listener);
 
     let drain = async {
@@ -507,6 +509,10 @@ pub async fn run_daemon(idle_timeout_mins: Option<u64>) -> Result<()> {
         eprintln!("Warning: agent session unavailable during shutdown; skipping cleanup");
     }
 
+    // Remove socket/PID files last, immediately before returning, so callers
+    // waiting for the daemon to stop do not race the still-held spawn lock.
+    cleanup_guard.cleanup();
+
     Ok(())
 }
 
@@ -533,6 +539,7 @@ fn restore_agent_overrides(
     prev_no_stream: bool,
     prev_no_tools: bool,
     prev_model: Option<&str>,
+    prev_api_context_size: Option<u64>,
 ) {
     agent.system_override = prev_system_override.clone();
     agent.no_stream = prev_no_stream;
@@ -540,6 +547,37 @@ fn restore_agent_overrides(
     if let Some(prev_model) = prev_model {
         let _ = agent.switch_model(prev_model);
     }
+    agent.set_api_context_size(prev_api_context_size);
+}
+
+/// Build the token-usage event for a completed daemon chat turn.
+fn usage_event_for(agent: &AgentSession) -> Event {
+    let est = agent.estimated_context_tokens();
+    let budget = agent.context_budget();
+    match agent.last_usage() {
+        Some(u) => Event::Usage {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            total_tokens: u.total_tokens,
+            estimated_context_tokens: est,
+            model: agent.resolved.model.clone(),
+            context_budget: budget,
+        },
+        None => Event::Usage {
+            prompt_tokens: est,
+            completion_tokens: 0,
+            total_tokens: 0,
+            estimated_context_tokens: est,
+            model: agent.resolved.model.clone(),
+            context_budget: budget,
+        },
+    }
+}
+
+/// Terminal events for a successful daemon chat turn, ordered so clients see
+/// the Usage event before the stream-terminating Done event.
+fn completion_events(usage: Event) -> [Event; 2] {
+    [usage, Event::Done]
 }
 
 /// Handle a single client connection.
@@ -620,36 +658,16 @@ async fn handle_connection(
                 return;
             }
 
-            // For stateless per-request behavior (matching inline -p mode),
-            // we reset the agent's messages to just the system prompt for each request.
-            // This ensures no history bleed between independent -p calls.
-            // Build the system prompt fresh for this request.
-            let system_prompt = if let Some(sys_prompt) = system {
-                sys_prompt
-            } else {
-                prompt::build_system_prompt_with_model(
-                    &agent.soul,
-                    &agent.memory,
-                    &agent.kstore,
-                    &agent.skills,
-                    &agent.config,
-                    &agent.resolved.model,
-                )
-            };
-
+            // Capture overrides before any request-specific mutation so every
+            // error path can restore the agent.
             let prev_system_override = agent.system_override.clone();
             let prev_no_stream = agent.no_stream;
             let prev_no_tools = agent.no_tools;
+            let prev_api_context_size = agent.api_context_size();
 
-            // Reset messages to just the system prompt for stateless operation
-            agent.messages = vec![Message::system(&system_prompt)];
-            agent.tool_cache.invalidate();
-
-            // Pin the caller's system prompt so `switch_model` below does not
-            // regenerate messages[0] and clobber an explicit `-s` override.
-            agent.system_override = Some(system_prompt);
-
-            // Switch model if requested, save previous for restoration
+            // Switch model first so the rebuilt system prompt reflects the
+            // request's model in its Context Model line. Save the previous
+            // model for restoration after the turn.
             let prev_model = if let Some(new_model) = model {
                 let prev = agent.resolved.model.clone();
                 if let Err(e) = agent.switch_model(&new_model) {
@@ -659,6 +677,7 @@ async fn handle_connection(
                         prev_no_stream,
                         prev_no_tools,
                         None,
+                        prev_api_context_size,
                     );
                     *agent_slot.lock().await = Some(agent);
                     let _ = write_event(
@@ -674,6 +693,32 @@ async fn handle_connection(
             } else {
                 None
             };
+
+            // For stateless per-request behavior (matching inline -p mode),
+            // we reset the agent's messages to just the system prompt for each
+            // request. This ensures no history bleed between independent -p
+            // calls. Build the system prompt fresh for this request after the
+            // model switch (unless the caller supplied an explicit `-s`).
+            let system_prompt = if let Some(sys_prompt) = system {
+                sys_prompt
+            } else {
+                prompt::build_system_prompt_with_model(
+                    &agent.soul,
+                    &agent.memory,
+                    &agent.kstore,
+                    &agent.skills,
+                    &agent.config,
+                    &agent.resolved.model,
+                )
+            };
+
+            // Reset messages to just the system prompt for stateless operation
+            agent.messages = vec![Message::system(&system_prompt)];
+            agent.tool_cache.invalidate();
+
+            // Pin the request's system prompt for this turn so tool-triggered
+            // prompt refreshes do not overwrite it; restored after the turn.
+            agent.system_override = Some(system_prompt);
 
             // Apply overrides
             agent.no_stream = no_stream;
@@ -691,6 +736,7 @@ async fn handle_connection(
                         prev_no_stream,
                         prev_no_tools,
                         prev_model.as_deref(),
+                        prev_api_context_size,
                     );
                     *agent_slot.lock().await = Some(returned);
                     let _ = write_event(
@@ -705,7 +751,16 @@ async fn handle_connection(
             };
 
             let mut client_connected = true;
+            let mut saw_error = false;
             while let Some(event) = rx.recv().await {
+                // Suppress Done while forwarding: it is re-emitted after the
+                // Usage event once the turn returns. Error is tracked so a
+                // failed turn is not followed by Usage/Done.
+                match &event {
+                    Event::Done => continue,
+                    Event::Error { .. } => saw_error = true,
+                    _ => {}
+                }
                 // Keep draining the event channel even after a client
                 // disconnects so the agent task can finish and return the
                 // session.
@@ -716,29 +771,14 @@ async fn handle_connection(
 
             match handle.await {
                 Ok(Ok(mut returned)) => {
-                    // Report this turn's token usage before restoring.
-                    if client_connected {
-                        let est = returned.estimated_context_tokens();
-                        let budget = returned.context_budget();
-                        let usage_event = match returned.last_usage() {
-                            Some(u) => Event::Usage {
-                                prompt_tokens: u.prompt_tokens,
-                                completion_tokens: u.completion_tokens,
-                                total_tokens: u.total_tokens,
-                                estimated_context_tokens: est,
-                                model: returned.resolved.model.clone(),
-                                context_budget: budget,
-                            },
-                            None => Event::Usage {
-                                prompt_tokens: est,
-                                completion_tokens: 0,
-                                total_tokens: 0,
-                                estimated_context_tokens: est,
-                                model: returned.resolved.model.clone(),
-                                context_budget: budget,
-                            },
-                        };
-                        let _ = write_event(&mut writer, &usage_event).await;
+                    // Report this turn's token usage before Done, then restore
+                    // the agent's pre-request state. On a failed turn the
+                    // forwarded Error is terminal; do not emit Usage/Done.
+                    if client_connected && !saw_error {
+                        let usage_event = usage_event_for(&returned);
+                        for event in completion_events(usage_event) {
+                            let _ = write_event(&mut writer, &event).await;
+                        }
                     }
                     restore_agent_overrides(
                         &mut returned,
@@ -746,6 +786,7 @@ async fn handle_connection(
                         prev_no_stream,
                         prev_no_tools,
                         prev_model.as_deref(),
+                        prev_api_context_size,
                     );
                     *agent_slot.lock().await = Some(returned);
                 }
@@ -948,7 +989,8 @@ fn read_pid_with_timeout(read_fd: std::os::fd::RawFd, timeout_ms: i32) -> Option
 
 /// Acquire the advisory spawn lock (`~/.enchanter/daemon.lock`) without
 /// blocking. The returned FD has FD_CLOEXEC cleared so the daemon grandchild
-/// inherits and holds the lock for its lifetime.
+/// inherits it across execv; the daemon then marks it close-on-exec (via
+/// [`mark_lock_fd_cloexec`]) so its own children do not inherit the lock.
 #[cfg(unix)]
 fn acquire_daemon_lock() -> Result<std::os::fd::OwnedFd> {
     use std::os::fd::{AsRawFd, OwnedFd};
@@ -990,6 +1032,22 @@ fn acquire_daemon_lock() -> Result<std::os::fd::OwnedFd> {
     Ok(fd)
 }
 
+/// Mark the inherited daemon spawn-lock FD close-on-exec so MCP servers and
+/// exec'd tool children do not inherit the lock. The daemon must keep the FD
+/// open for its own lifetime (the lock is released only on process exit), so
+/// this only sets FD_CLOEXEC and never closes the descriptor. Invalid negative
+/// descriptors and fcntl errors are ignored.
+pub fn mark_lock_fd_cloexec(fd: Option<i32>) {
+    let Some(fd) = fd.filter(|fd| *fd >= 0) else {
+        return;
+    };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return;
+    }
+    let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+}
+
 /// Start the daemon as a background process. Returns the daemon PID.
 ///
 /// Uses the classic Unix double-fork pattern to properly detach from the
@@ -1005,6 +1063,10 @@ pub fn spawn_daemon(idle_timeout_mins: Option<u64>) -> Result<u32> {
 
     // Serialize spawns; also refuse if a daemon already holds the lock.
     let lock_fd = acquire_daemon_lock()?;
+    let lock_fd_num = {
+        use std::os::fd::AsRawFd;
+        lock_fd.as_raw_fd()
+    };
 
     // Check for a live daemon before touching any existing socket/PID files.
     // Only stale files (connect fails) are removed.
@@ -1041,6 +1103,7 @@ pub fn spawn_daemon(idle_timeout_mins: Option<u64>) -> Result<u32> {
     if let Some(mins) = idle_timeout_mins {
         args.push(format!("--idle-timeout={}", mins));
     }
+    args.push(format!("--daemon-lock-fd={}", lock_fd_num));
     args.push("--daemon-foreground".to_string());
     args.push("daemon".to_string());
     args.push("start".to_string());
@@ -1164,7 +1227,9 @@ pub fn spawn_daemon(idle_timeout_mins: Option<u64>) -> Result<u32> {
     }
 
     // `lock_fd` is intentionally kept open across execv (FD_CLOEXEC cleared)
-    // so the daemon process holds the spawn lock for its lifetime.
+    // so the daemon process inherits and holds the spawn lock for its
+    // lifetime. Its FD number is passed via --daemon-lock-fd so the daemon can
+    // mark it close-on-exec before spawning any children.
     let _lock_fd = lock_fd;
 
     // Exec the enchanter binary as the daemon
@@ -1216,32 +1281,75 @@ fn process_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
+/// Parse `/proc/<pid>/cmdline` NUL-separated bytes into arguments.
+#[cfg(target_os = "linux")]
+fn proc_cmdline_args(cmdline: &[u8]) -> Vec<String> {
+    cmdline
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect()
+}
+
+/// True when argv contains both the `daemon` and `start` subcommand tokens.
+#[cfg(target_os = "linux")]
+fn cmdline_has_daemon_start(args: &[String]) -> bool {
+    args.iter().any(|a| a == "daemon") && args.iter().any(|a| a == "start")
+}
+
+/// True when a process name/executable looks like an enchanter binary.
+#[cfg(target_os = "linux")]
+fn name_looks_like_enchanter(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("enchanter")
+}
+
 /// Verify that `pid` belongs to an enchanter daemon before signaling it.
 ///
-/// On Linux we compare `/proc/<pid>/exe` (canonicalized) against this
-/// executable, falling back to `/proc/<pid>/comm`. Other Unix platforms cannot
-/// verify ownership without extra tooling, so we refuse to guess.
+/// On Linux we require either a canonical `/proc/<pid>/exe` equal to this
+/// executable, or a command line containing both `daemon` and `start` plus an
+/// enchanter-looking process name/executable. A `/proc/<pid>/comm` substring
+/// match alone is never sufficient (it would accept an unrelated process or
+/// enchanter REPL). Other Unix platforms cannot verify ownership without extra
+/// tooling, so we refuse to guess.
 #[cfg(unix)]
 fn pid_belongs_to_enchanter(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
-        if let (Ok(current), Ok(exe)) = (
-            std::env::current_exe().and_then(|p| p.canonicalize()),
-            std::fs::read_link(format!("/proc/{}/exe", pid)).and_then(|p| p.canonicalize()),
-        ) && exe == current
+        let proc_exe = std::fs::read_link(format!("/proc/{}/exe", pid))
+            .ok()
+            .and_then(|p| p.canonicalize().ok());
+        if let Ok(current) = std::env::current_exe().and_then(|p| p.canonicalize())
+            && proc_exe.as_ref() == Some(&current)
         {
             return true;
         }
-        if let Ok(comm) = std::fs::read_to_string(format!("/proc/{}/comm", pid)) {
-            let comm = comm.trim();
-            if comm.contains("enchanter") {
-                return true;
-            }
+
+        let args = std::fs::read(format!("/proc/{}/cmdline", pid))
+            .map(|bytes| proc_cmdline_args(&bytes))
+            .unwrap_or_default();
+        if !cmdline_has_daemon_start(&args) {
+            return false;
         }
-        false
+
+        let comm_looks = std::fs::read_to_string(format!("/proc/{}/comm", pid))
+            .ok()
+            .is_some_and(|c| name_looks_like_enchanter(c.trim()));
+        let exe_looks = proc_exe
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(name_looks_like_enchanter);
+        let argv0_looks = args
+            .first()
+            .and_then(|a| Path::new(a).file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(name_looks_like_enchanter);
+        comm_looks || exe_looks || argv0_looks
     }
     #[cfg(not(target_os = "linux"))]
     {
+        // No portable libc-only way to verify process identity here; refuse
+        // to signal rather than risk killing an unrelated process.
         let _ = pid;
         false
     }
@@ -1264,11 +1372,25 @@ fn remove_stale_daemon_files(sock: &Path, pid_file: &Path, pid: u32) {
     }
 }
 
-/// Check whether the daemon socket disappears within `timeout`.
-async fn wait_for_socket_gone(sock: &Path, timeout: Duration) -> bool {
+/// Check whether the daemon has fully stopped within `timeout`: its socket is
+/// gone AND (when the captured daemon PID is known) the process is no longer
+/// alive, or otherwise the PID file is gone. Waiting for the process to exit
+/// (not just file cleanup) prevents an immediate restart from racing the old
+/// daemon's still-held spawn lock.
+async fn wait_for_daemon_stopped(
+    sock: &Path,
+    pid_file: &Path,
+    pid: Option<u32>,
+    timeout: Duration,
+) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
-        if !sock.exists() {
+        let socket_gone = !sock.exists();
+        let pid_gone = match pid {
+            Some(pid) => !process_alive(pid),
+            None => !pid_file.exists(),
+        };
+        if socket_gone && pid_gone {
             return true;
         }
         if Instant::now() >= deadline {
@@ -1285,11 +1407,17 @@ pub async fn stop_daemon() -> Result<()> {
     let pid_file = pid_path();
     match send_request(&Request::Shutdown).await {
         Ok(_) => {
-            if wait_for_socket_gone(&sock, STOP_WAIT_TIMEOUT).await {
+            // Capture the PID before waiting: the daemon removes the PID file
+            // during final cleanup.
+            let pid = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|contents| contents.trim().parse::<u32>().ok());
+            if wait_for_daemon_stopped(&sock, &pid_file, pid, STOP_WAIT_TIMEOUT).await {
                 Ok(())
             } else {
                 anyhow::bail!(
-                    "Daemon acknowledged shutdown but socket {} is still present",
+                    "Daemon acknowledged shutdown but did not stop within {}s (socket {} still present or process still running)",
+                    STOP_WAIT_TIMEOUT.as_secs(),
                     sock.display()
                 )
             }
@@ -1692,6 +1820,128 @@ mod tests {
         let err = ensure_daemon_done(false).unwrap_err();
         assert!(err.to_string().contains("before completion"));
         assert!(chat_request_was_sent(&err));
+    }
+
+    #[test]
+    fn completion_events_orders_usage_before_done() {
+        let usage = Event::Usage {
+            prompt_tokens: 1,
+            completion_tokens: 2,
+            total_tokens: 3,
+            estimated_context_tokens: 4,
+            model: "test-model".to_string(),
+            context_budget: Some(1000),
+        };
+        let events = completion_events(usage);
+        assert!(matches!(events[0], Event::Usage { .. }));
+        assert!(matches!(events[1], Event::Done));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mark_lock_fd_cloexec_sets_flag_without_closing_fd() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        use std::os::fd::AsRawFd;
+        let fd = file.as_raw_fd();
+        // std::fs may open with O_CLOEXEC already; clear it to model the
+        // inherited lock FD (which spawn_daemon deliberately leaves without
+        // FD_CLOEXEC across execv).
+        assert!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } >= 0);
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_eq!(flags & libc::FD_CLOEXEC, 0);
+
+        mark_lock_fd_cloexec(Some(fd));
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        // FD must still be valid/open (the lock stays held for daemon life).
+        assert!(unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0);
+
+        // Invalid descriptors are ignored without panicking.
+        mark_lock_fd_cloexec(None);
+        mark_lock_fd_cloexec(Some(-1));
+        drop(file);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cmdline_and_name_helpers() {
+        let args = proc_cmdline_args(b"enchanter\0--daemon-foreground\0daemon\0start\0");
+        assert_eq!(
+            args,
+            vec![
+                "enchanter".to_string(),
+                "--daemon-foreground".to_string(),
+                "daemon".to_string(),
+                "start".to_string()
+            ]
+        );
+        assert!(cmdline_has_daemon_start(&args));
+        assert!(!cmdline_has_daemon_start(&[
+            "enchanter".to_string(),
+            "daemon".to_string()
+        ]));
+        assert!(!cmdline_has_daemon_start(&[
+            "enchanter".to_string(),
+            "start".to_string()
+        ]));
+        assert!(name_looks_like_enchanter("enchanter"));
+        assert!(name_looks_like_enchanter("enchanterd"));
+        assert!(!name_looks_like_enchanter("bash"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_stopped_checks_socket_and_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("sock");
+        let pid_file = dir.path().join("daemon.pid");
+        std::fs::write(&pid_file, std::process::id().to_string()).unwrap();
+        std::fs::write(&sock, b"").unwrap();
+        assert!(
+            !wait_for_daemon_stopped(
+                &sock,
+                &pid_file,
+                Some(std::process::id()),
+                Duration::from_millis(50)
+            )
+            .await
+        );
+
+        // Socket gone but our own live PID file remains: still not stopped.
+        let _ = std::fs::remove_file(&sock);
+        assert!(
+            !wait_for_daemon_stopped(
+                &sock,
+                &pid_file,
+                Some(std::process::id()),
+                Duration::from_millis(50)
+            )
+            .await
+        );
+
+        // Even after the PID file is removed, a known live PID keeps the wait
+        // active until the process actually exits.
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(
+            !wait_for_daemon_stopped(
+                &sock,
+                &pid_file,
+                Some(std::process::id()),
+                Duration::from_millis(50)
+            )
+            .await
+        );
+        // With no known PID, cleanup of the PID file completes the condition.
+        assert!(wait_for_daemon_stopped(&sock, &pid_file, None, Duration::from_millis(50)).await);
     }
 
     #[cfg(unix)]

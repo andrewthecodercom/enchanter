@@ -474,6 +474,18 @@ impl AgentSession {
         self.last_usage
     }
 
+    /// Context window size reported by the provider's /models endpoint, if any.
+    /// Exposed so callers (daemon model override) can preserve it across a
+    /// temporary model switch.
+    pub(crate) fn api_context_size(&self) -> Option<u64> {
+        self.api_context_size
+    }
+
+    /// Restore/set the provider-queried context window size.
+    pub(crate) fn set_api_context_size(&mut self, value: Option<u64>) {
+        self.api_context_size = value;
+    }
+
     /// Query the provider's /models endpoint for this model's context window.
     /// Best-effort: on failure the built-in table remains the fallback.
     pub async fn refresh_api_context_size(&mut self) {
@@ -483,7 +495,7 @@ impl AgentSession {
         )
         .await;
         if let Some(info) = info.get(&self.resolved.model) {
-            self.api_context_size = info.context_size;
+            self.set_api_context_size(info.context_size);
         }
     }
 
@@ -498,7 +510,7 @@ impl AgentSession {
         if let Some(cw) = self.resolved.context_window {
             return Some((cw, crate::model_info::ContextSource::Config));
         }
-        if let Some(api) = self.api_context_size {
+        if let Some(api) = self.api_context_size() {
             return Some((api, crate::model_info::ContextSource::ApiQuery));
         }
         crate::status_bar::model_context_size(&self.resolved.model)
@@ -552,8 +564,21 @@ impl AgentSession {
         approval_tx: Option<mpsc::UnboundedSender<ApprovalDecision>>,
         approval_rx: Option<mpsc::UnboundedReceiver<ApprovalDecision>>,
     ) -> Result<SpawnedTurn> {
-        self.spawn_turn_events(Some(user_prompt), approval_tx, approval_rx)
+        self.chat_events_spawned_with_approval_recover(user_prompt, approval_tx, approval_rx)
             .map_err(|failure| failure.1)
+    }
+
+    /// Like [`Self::chat_events_spawned_with_approval`], but returns the
+    /// [`AgentSession`] back in the error when the turn cannot be spawned, so
+    /// long-lived callers (REPL) do not lose the agent on spawn failure.
+    #[allow(dead_code)]
+    pub fn chat_events_spawned_with_approval_recover(
+        self,
+        user_prompt: &str,
+        approval_tx: Option<mpsc::UnboundedSender<ApprovalDecision>>,
+        approval_rx: Option<mpsc::UnboundedReceiver<ApprovalDecision>>,
+    ) -> std::result::Result<SpawnedTurn, SpawnTurnFailure> {
+        self.spawn_turn_events(Some(user_prompt), approval_tx, approval_rx)
     }
 
     /// Start a retry and immediately return the event receiver, spawning the
@@ -569,8 +594,19 @@ impl AgentSession {
         approval_tx: Option<mpsc::UnboundedSender<ApprovalDecision>>,
         approval_rx: Option<mpsc::UnboundedReceiver<ApprovalDecision>>,
     ) -> Result<SpawnedTurn> {
-        self.spawn_turn_events(None, approval_tx, approval_rx)
+        self.retry_events_spawned_with_approval_recover(approval_tx, approval_rx)
             .map_err(|failure| failure.1)
+    }
+
+    /// Like [`Self::retry_events_spawned_with_approval`], but returns the
+    /// [`AgentSession`] back in the error when the turn cannot be spawned.
+    #[allow(dead_code)]
+    pub fn retry_events_spawned_with_approval_recover(
+        self,
+        approval_tx: Option<mpsc::UnboundedSender<ApprovalDecision>>,
+        approval_rx: Option<mpsc::UnboundedReceiver<ApprovalDecision>>,
+    ) -> std::result::Result<SpawnedTurn, SpawnTurnFailure> {
+        self.spawn_turn_events(None, approval_tx, approval_rx)
     }
 
     /// Shared implementation for spawned chat/retry turns. On failure before
@@ -621,17 +657,49 @@ impl AgentSession {
         self.run_agent_loop().await
     }
 
+    /// Rebuild the live message window from the session file on disk, keeping a
+    /// freshly built system prompt at index 0 and clearing the read-only tool
+    /// cache. Used after undo/retry so ephemeral state (compaction summaries,
+    /// nudges) never diverges from persisted history.
+    fn reload_history_from_session(&mut self) -> Result<()> {
+        let entries = self.session.load_current_entries()?;
+        let mut messages = Session::entries_to_messages(&entries);
+        let system_prompt = match &self.system_override {
+            Some(s) => s.clone(),
+            None => prompt::build_system_prompt_with_model(
+                &self.soul,
+                &self.memory,
+                &self.kstore,
+                &self.skills,
+                &self.config,
+                &self.resolved.model,
+            ),
+        };
+        if messages.is_empty() {
+            messages.push(Message::system(&system_prompt));
+        } else if messages[0].role == "system" {
+            messages[0] = Message::system(&system_prompt);
+        } else {
+            messages.insert(0, Message::system(&system_prompt));
+        }
+        self.messages = messages;
+        self.tool_cache = ToolResultCache::default();
+        Ok(())
+    }
+
     /// Drop everything after the last real user message (skipping synthetic
     /// nudges/summaries) from both the live window and the session file.
     fn truncate_for_retry(&mut self) -> Result<bool> {
         let Some(idx) = last_real_user_index(&self.messages) else {
             self.session.truncate_from_last_user(false)?;
+            self.reload_history_from_session()?;
             return Ok(false);
         };
         if idx + 1 < self.messages.len() {
             self.messages.truncate(idx + 1);
         }
         self.session.truncate_from_last_user(false)?;
+        self.reload_history_from_session()?;
         Ok(true)
     }
 
@@ -643,6 +711,7 @@ impl AgentSession {
         };
         self.session.truncate_from_last_user(true)?;
         self.messages.truncate(idx);
+        self.reload_history_from_session()?;
         Ok(true)
     }
 
@@ -744,7 +813,7 @@ impl AgentSession {
         );
         self.resolved = new_resolved;
         // Provider-queried context size belongs to the previous model.
-        self.api_context_size = None;
+        self.set_api_context_size(None);
 
         // Refresh system prompt to update the Model: line
         if self.system_override.is_none() {
@@ -1660,10 +1729,13 @@ mod tests {
             Message::user("q2"),
             Message::assistant("a2"),
         ];
+        let args = serde_json::json!({"path": "/tmp/test.txt"});
+        agent.tool_cache.insert("read_file", &args, "cached");
 
         assert!(agent.undo().unwrap());
         assert_eq!(agent.messages.len(), 3);
         assert_eq!(agent.messages[2].content.as_deref(), Some("a1"));
+        assert!(agent.tool_cache.get("read_file", &args).is_none());
         let entries = crate::session::Session::load_from_dir(&id, dir.path()).unwrap();
         assert_eq!(entries.len(), 3); // meta + q1 + a1
         assert!(
@@ -1703,15 +1775,16 @@ mod tests {
         ];
 
         assert!(agent.truncate_for_retry().unwrap());
-        // Kept through q2 (index 5); a2 and the synthetic nudge are dropped.
-        assert_eq!(agent.messages.len(), 6);
-        assert_eq!(agent.messages[5].content.as_deref(), Some("q2"));
-        assert!(
-            agent.messages[3]
-                .content
+        // Reloaded from persisted history: kept through q2; a2, the synthetic
+        // compaction summary (never persisted), and the synthetic nudge are gone.
+        assert_eq!(agent.messages.len(), 4);
+        assert_eq!(agent.messages[0].role, "system");
+        assert_eq!(agent.messages[3].content.as_deref(), Some("q2"));
+        assert!(!agent.messages.iter().any(|m| {
+            m.content
                 .as_deref()
                 .is_some_and(|c| c.starts_with(COMPACTION_SUMMARY_PREFIX))
-        );
+        }));
 
         let entries = crate::session::Session::load_from_dir(&id, dir.path()).unwrap();
         assert_eq!(entries.len(), 4); // meta + q1 + a1 + q2
@@ -1901,5 +1974,119 @@ mod tests {
             "{}\nthis is a real-looking summary",
             "[Summary of earlier conversation, condensed to save context]"
         ))));
+    }
+
+    #[test]
+    fn api_context_size_accessors_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = crate::session::Session::new_in_dir("m", dir.path(), None).unwrap();
+        let mut agent = test_agent(session, None);
+        assert_eq!(agent.api_context_size(), None);
+        agent.set_api_context_size(Some(64_000));
+        assert_eq!(agent.api_context_size(), Some(64_000));
+        agent.set_api_context_size(None);
+        assert_eq!(agent.api_context_size(), None);
+    }
+
+    #[test]
+    fn undo_and_retry_after_compaction_match_persisted_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let persisted = [
+            Message::user("q1"),
+            Message::assistant("a1"),
+            Message::user("q2"),
+            Message::assistant("a2"),
+            Message::user("q3"),
+            Message::assistant("a3"),
+        ];
+        let full = {
+            let mut msgs = vec![Message::system("SYSTEM")];
+            msgs.extend(persisted.iter().cloned());
+            msgs
+        };
+        let split = compaction_split(&full, 2).unwrap();
+        assert_eq!(full[split].content.as_deref(), Some("q3"));
+        let compacted = apply_compaction(&full, split, "SUMMARY");
+
+        let to_values = |msgs: &[Message]| -> Vec<serde_json::Value> {
+            msgs.iter()
+                .map(|m| serde_json::to_value(m).unwrap())
+                .collect()
+        };
+
+        // Undo after compaction: the summary and q3/a3 are gone, and the live
+        // window matches the persisted session exactly.
+        let mut session = crate::session::Session::new_in_dir("m", dir.path(), None).unwrap();
+        for msg in &persisted {
+            session.append(msg).unwrap();
+        }
+        let id = session.id().to_string();
+        let mut agent = test_agent(session, None);
+        agent.messages = compacted.clone();
+
+        assert!(agent.undo().unwrap());
+        let entries = crate::session::Session::load_from_dir(&id, dir.path()).unwrap();
+        let expected = crate::session::Session::entries_to_messages(&entries);
+        assert_eq!(agent.messages[0].role, "system");
+        assert_eq!(agent.messages[0].content.as_deref(), Some("SYSTEM"));
+        assert_eq!(to_values(&agent.messages[1..]), to_values(&expected));
+        assert_eq!(
+            agent.messages.last().unwrap().content.as_deref(),
+            Some("a2")
+        );
+        assert!(!agent.messages.iter().any(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.starts_with(COMPACTION_SUMMARY_PREFIX))
+        }));
+
+        // Retry after compaction: keeps the last real user (q3), drops a3, and
+        // matches persisted history (without the synthetic summary).
+        let mut session2 = crate::session::Session::new_in_dir("m", dir.path(), None).unwrap();
+        for msg in &persisted {
+            session2.append(msg).unwrap();
+        }
+        let id2 = session2.id().to_string();
+        let mut agent2 = test_agent(session2, None);
+        agent2.messages = compacted;
+
+        assert!(agent2.truncate_for_retry().unwrap());
+        let entries2 = crate::session::Session::load_from_dir(&id2, dir.path()).unwrap();
+        let expected2 = crate::session::Session::entries_to_messages(&entries2);
+        assert_eq!(agent2.messages[0].role, "system");
+        assert_eq!(to_values(&agent2.messages[1..]), to_values(&expected2));
+        assert_eq!(
+            agent2.messages.last().unwrap().content.as_deref(),
+            Some("q3")
+        );
+        assert!(!agent2.messages.iter().any(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.starts_with(COMPACTION_SUMMARY_PREFIX))
+        }));
+    }
+
+    #[test]
+    fn retry_with_approval_recover_returns_agent_on_spawn_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = crate::session::Session::new_in_dir("m", dir.path(), None).unwrap();
+        let id = session.id().to_string();
+        let path = session.path().clone();
+        let mut agent = test_agent(session, None);
+        agent.messages = vec![Message::system("SYSTEM"), Message::user("q1")];
+        std::fs::remove_file(&path).unwrap();
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let failure = match agent.retry_events_spawned_with_approval_recover(Some(tx), Some(rx)) {
+            Ok(_) => panic!("expected spawn failure after session file removal"),
+            Err(failure) => failure,
+        };
+        let (returned, err) = *failure;
+        assert_eq!(returned.session.id(), id);
+        assert!(
+            err.to_string().contains("reading session file"),
+            "err={}",
+            err
+        );
     }
 }

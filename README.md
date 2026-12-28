@@ -4,7 +4,7 @@ A focused AI agent harness. Single Rust binary, any OpenAI-compatible provider, 
 
 Reads your SOUL, loads your memory, finds your skills, talks to your model. Nothing more.
 
-**[Full documentation →](https://andrewthecoder.com/projects/enchanter)** · **[Changelog](CHANGELOG.md)** · **Latest release: [v0.9.3](https://github.com/andrewthecodercom/enchanter/releases/tag/v0.9.3)**
+**[Full documentation →](https://andrewthecoder.com/projects/enchanter)** · **[Changelog](CHANGELOG.md)** · **Latest release: [v0.9.4](https://github.com/andrewthecodercom/enchanter/releases/tag/v0.9.4)**
 
 ## Setup
 
@@ -256,7 +256,10 @@ server fails instead of hanging the CLI.
 The daemon streams responses as JSONL events over the Unix socket, so content
 and tool events arrive as they happen. SIGHUP performs a graceful
 restart/shutdown (cleanup + exit 0); start the daemon again to pick up changed
-config.
+config. The daemon keeps one reusable agent session: each stateless `-p`
+request resets the prompt window, while the session JSONL accumulates those
+requests and may receive an exit summary on shutdown when `summarize_on_exit`
+is enabled.
 
 ## Web UI
 
@@ -319,10 +322,12 @@ When you exit the REPL with `/exit`, `/quit`, `/bye`, or Ctrl+D, Enchanter gener
 
 Every conversation is appended to `~/.enchanter/sessions/` as a JSONL file.
 Each session gets a unique ID, and messages (user, assistant, tool calls, tool
-results) are recorded turn-by-turn. A torn final line from a crash is ignored
-on load and repaired on resume; undo/retry also truncate the persisted session
-file. Interrupted tool-call batches are repaired on resume with synthetic
-interrupted-tool results.
+results) are recorded turn-by-turn. A torn final line from a crash (including
+one cut mid-multibyte UTF-8 sequence) is ignored on load and repaired on
+resume; undo/retry also truncate the persisted session file. Interrupted
+tool-call batches are repaired on resume with synthetic interrupted-tool
+results, duplicate tool results are dropped, and orphan tool results become
+non-tool history notes.
 
 List recent sessions:
 
@@ -364,7 +369,7 @@ The store lives at `~/.enchanter/knowledge/kstore.json` and is human-readable, g
 
 ### Project-level knowledge
 
-When you run enchanter inside a project with a trusted `.enchanter/` directory, project-level knowledge is merged on top of the global store for that session. Project entries override global entries with the same key without modifying the global `kstore.json`; saving preserves any global entry hidden by an overlay override. See [Project overlays and trust](#project-overlays-and-trust) for enabling trusted overlays.
+When you run enchanter inside a project with a trusted `.enchanter/` directory, project-level knowledge is merged on top of the global store for that session. Project entries override global entries with the same key without modifying the global `kstore.json`; saving preserves any global entry hidden by an overlay override. Forgetting an overlay-backed key removes only the session override (restoring the global entry if one was shadowed); forgetting it again deletes the global entry. Global saves merge concurrent changes under an advisory lock. See [Project overlays and trust](#project-overlays-and-trust) for enabling trusted overlays.
 
 Place a `kstore.json` in your project's `.enchanter/knowledge/` directory:
 
@@ -460,9 +465,10 @@ overlay config/knowledge files produce warnings rather than aborting startup.
 
 On Linux, Enchanter confines `exec_command` (shell execution) using Landlock,
 a kernel-level LSM that restricts file access to an allowlist. The sandboxed
-shell can only read/write within `allowed_paths` and read/execute system
-directories (`/usr`, `/bin`, `/lib`, etc.); `/proc` is not readable. Write
-access to system dirs is denied.
+shell can read/write within `allowed_paths` plus scratch dirs (`/tmp`,
+`/var/tmp`) and curated device files (`/dev/null`, `/dev/urandom`, etc.), and
+read/execute system directories (`/usr`, `/bin`, `/lib`, etc.); `/proc` is not
+readable. Write access to system dirs is denied.
 
 Enforcement is tiered by the kernel's Landlock ABI: V1+ gives filesystem
 confinement, V4+ denies TCP bind/connect, V6+ denies abstract Unix-socket
@@ -546,6 +552,11 @@ to set it).
 
 The web server also validates `Host`, `Origin`, and `Sec-Fetch-Site` headers
 on every request to protect against DNS rebinding and cross-site requests.
+State-changing requests (`POST`/`PUT`/`PATCH`/`DELETE`) additionally require a
+same-origin `Origin`, `Sec-Fetch-Site: same-origin|none`, or a JSON
+`Content-Type` (which forces a CORS preflight cross-origin). The UI's Stop
+button calls `/api/stop`; stop is reported as not cancellable while a
+non-abortable operation such as resume is in progress.
 
 ## Agent configuration
 
@@ -569,28 +580,35 @@ agent:
 ```
 
 `max_turns` sets a hard limit on how many agent loop iterations (model calls)
-can occur in a single session. When the limit is approached, a soft-limit
-nudge reminds the agent to wrap up. Set to `0` for unlimited. Default is 150.
+can occur in a single chat loop (each REPL turn starts a fresh loop; daemon
+requests are also individual chat loops). When the limit is approached, a
+soft-limit nudge reminds the agent to wrap up. Set to `0` for unlimited.
+Default is 150.
 
 Memory entries are never dropped silently. At startup and on agent turns,
 once the entry count exceeds `max(max_entries, summarize_threshold)`, the
 oldest overflow is summarized via the model and trimmed toward `max_entries`;
-the system prompt is refreshed when memory changes. Entries too large to
-summarize are kept intact, and an empty summarizer response leaves memory
-unchanged. `memory remove`/`replace` reject empty search strings.
+oversized entries are chunked and summarized instead of bypassing the cap, and
+the summary is bounded (keeping the most recent text). Both `SUMMARY.md` and
+`MEMORY.md` are persisted transactionally with rollback on failure, and the
+system prompt is refreshed when memory changes. An empty summarizer response
+leaves memory unchanged. `memory remove`/`replace` reject empty search strings.
+Prompt injection of memory and knowledge is bounded: the summary, USER/MEMORY
+entry sections, and knowledge block each have character caps. Project overlay
+memory/knowledge edits are session-only and do not modify the overlay files.
 
 The `context` block controls rolling compaction for long sessions. When the
 estimated token count exceeds `max_tokens` (estimated at chars÷4), older
 turns are summarized into a single compact message. The most recent
-`keep_last_turns` messages are always preserved verbatim. Both values are
-optional — without them, no compaction occurs and the full conversation is
-always sent.
+`keep_last_turns` messages are always preserved verbatim. Both fields default
+to 96,000 tokens and 20 messages, so compaction is active by default; set
+`max_tokens: 0` to disable it, or override either value in config.
 
-The status bar shows real-time context usage:
-`ctx:35% 28k/128k` — the percentage and estimated token count relative to
-the model's context window. Use `/ctx` to see the same information in the
-chat. Models with known context sizes show the budget; unknown models show
-only the estimated count.
+The status bar shows real-time context usage in the form
+`Context: 28k/128k (22%) │ model │ session` — the percentage and estimated
+token count relative to the model's context window. Use `/ctx` to see the same
+information in the chat. Models with known context sizes show the budget;
+unknown models show only the estimated count.
 
 ## Provider compatibility
 

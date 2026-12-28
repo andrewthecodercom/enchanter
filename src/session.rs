@@ -111,24 +111,58 @@ fn sanitize_session_prefix(name: &str) -> String {
     sanitized.chars().take(MAX_PREFIX).collect()
 }
 
-/// Parse JSONL session entries. A malformed *final* non-empty line is treated
-/// as a torn write and ignored; any earlier malformed line is an error. Error
-/// messages include only the line number (never raw line contents) so
-/// conversation data isn't leaked through error text.
-fn parse_entries(content: &str, path: &std::path::Path) -> Result<Vec<SessionEntry>> {
-    let lines: Vec<(usize, &str)> = content
-        .lines()
-        .enumerate()
-        .map(|(i, line)| (i + 1, line.trim()))
-        .filter(|(_, line)| !line.is_empty())
-        .collect();
-    let mut entries = Vec::with_capacity(lines.len());
-    for (pos, (line_no, line)) in lines.iter().enumerate() {
-        match serde_json::from_str::<SessionEntry>(line) {
-            Ok(entry) => entries.push(entry),
+/// Split raw session file bytes into physical lines, preserving each line's
+/// byte offset, 1-based physical line number, and whether it ended with `\n`.
+/// Working on bytes (rather than `&str`) keeps a crash that cuts a multibyte
+/// UTF-8 sequence in the final partial line from rejecting the whole file.
+fn split_raw_lines(content: &[u8]) -> Vec<(usize, usize, &[u8], bool)> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut line_no = 1usize;
+    for (idx, &byte) in content.iter().enumerate() {
+        if byte == b'\n' {
+            lines.push((line_no, start, &content[start..idx], true));
+            start = idx + 1;
+            line_no += 1;
+        }
+    }
+    if start < content.len() {
+        lines.push((line_no, start, &content[start..], false));
+    }
+    lines
+}
+
+/// Parse one raw session line into an entry, returning `None` for blank lines
+/// or lines that are not valid UTF-8 / valid JSON.
+fn parse_entry_bytes(bytes: &[u8]) -> Option<SessionEntry> {
+    let trimmed = bytes.trim_ascii();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let line = std::str::from_utf8(trimmed).ok()?;
+    serde_json::from_str::<SessionEntry>(line).ok()
+}
+
+/// Parse JSONL session entries. A malformed *final* non-empty line (including
+/// one that ends mid-multibyte UTF-8 sequence) is treated as a torn write and
+/// ignored; any earlier malformed line is an error. Error messages include only
+/// the line number (never raw line contents) so conversation data isn't leaked
+/// through error text.
+fn parse_entries(content: &[u8], path: &std::path::Path) -> Result<Vec<SessionEntry>> {
+    let chunks = split_raw_lines(content);
+    let last_nonempty = chunks
+        .iter()
+        .rposition(|(_, _, bytes, _)| !bytes.trim_ascii().is_empty());
+    let mut entries = Vec::with_capacity(chunks.len().saturating_sub(last_nonempty.unwrap_or(0)));
+    for (pos, (line_no, _, bytes, _)) in chunks.iter().enumerate() {
+        if bytes.trim_ascii().is_empty() {
+            continue;
+        }
+        match parse_entry_bytes(bytes) {
+            Some(entry) => entries.push(entry),
             // Tolerate a torn/partial final line (crash mid-append). Ignore it.
-            Err(_) if pos + 1 == lines.len() => break,
-            Err(_) => {
+            None if Some(pos) == last_nonempty => break,
+            None => {
                 return Err(anyhow::anyhow!(
                     "corrupt session entry at line {} in {}",
                     line_no,
@@ -270,53 +304,45 @@ impl Session {
     fn repair_file_for_append(path: &std::path::Path) -> Result<()> {
         use std::io::{Seek, SeekFrom};
 
-        let content = std::fs::read_to_string(path)
+        let content = std::fs::read(path)
             .with_context(|| format!("reading session file {}", path.display()))?;
         if content.is_empty() {
             return Ok(());
         }
 
-        // Split into chunks while tracking each chunk's byte offset.
-        let mut chunks: Vec<(usize, &str)> = Vec::new();
-        let mut offset = 0usize;
-        for chunk in content.split_inclusive('\n') {
-            chunks.push((offset, chunk));
-            offset += chunk.len();
-        }
-
+        let chunks = split_raw_lines(&content);
         // Only the final non-empty line may be torn.
         let last_nonempty = chunks
             .iter()
-            .rposition(|(_, chunk)| !chunk.trim().is_empty());
+            .rposition(|(_, _, bytes, _)| !bytes.trim_ascii().is_empty());
         let mut truncate_to: Option<usize> = None;
         let mut append_newline = false;
 
         if let Some(last_idx) = last_nonempty {
-            for (idx, (_, chunk)) in chunks.iter().enumerate().take(last_idx) {
-                let trimmed = chunk.trim();
-                if trimmed.is_empty() {
+            for (line_no, _, bytes, _) in chunks.iter().take(last_idx) {
+                if bytes.trim_ascii().is_empty() {
                     continue;
                 }
-                if serde_json::from_str::<SessionEntry>(trimmed).is_err() {
+                if parse_entry_bytes(bytes).is_none() {
                     anyhow::bail!(
                         "corrupt session entry at line {} in {}",
-                        idx + 1,
+                        line_no,
                         path.display()
                     );
                 }
             }
-            let (start, last_chunk) = chunks[last_idx];
-            let trimmed = last_chunk.trim();
-            if serde_json::from_str::<SessionEntry>(trimmed).is_ok() {
+            let (_, start, bytes, terminated) = chunks[last_idx];
+            if parse_entry_bytes(bytes).is_some() {
                 // Complete line, but may be missing its terminating newline.
-                if !last_chunk.ends_with('\n') {
+                if !terminated {
                     append_newline = true;
                 }
             } else {
-                // Torn/partial final line: cut it off.
+                // Torn/partial final line (including a cut multibyte UTF-8
+                // sequence): cut it off.
                 truncate_to = Some(start);
             }
-        } else if !content.ends_with('\n') {
+        } else if !content.ends_with(b"\n") {
             // Whitespace-only content without a trailing newline.
             append_newline = true;
         }
@@ -478,7 +504,7 @@ impl Session {
     /// and the latest title survive. The file is rewritten atomically and
     /// reopened for append; `message_count` and title are updated.
     pub fn truncate_from_last_user(&mut self, include_last_user: bool) -> Result<bool> {
-        let content = std::fs::read_to_string(&self.path)
+        let content = std::fs::read(&self.path)
             .with_context(|| format!("reading session file {}", self.path.display()))?;
         let entries = parse_entries(&content, &self.path)?;
         let Some(last_user_idx) = entries
@@ -556,9 +582,19 @@ impl Session {
     pub fn load_from_dir(id: &str, dir: &std::path::Path) -> Result<Vec<SessionEntry>> {
         validate_session_id(id)?;
         let path = dir.join(format!("{}.jsonl", id));
-        let content = std::fs::read_to_string(&path)
+        let content = std::fs::read(&path)
             .with_context(|| format!("reading session file {}", path.display()))?;
         parse_entries(&content, &path)
+    }
+
+    /// Load the entries currently stored for this session handle from disk.
+    pub fn load_current_entries(&self) -> Result<Vec<SessionEntry>> {
+        let dir = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        Self::load_from_dir(&self.id, dir)
     }
 
     /// Convert recorded entries back into conversation messages for replay.
@@ -644,14 +680,28 @@ impl Session {
     }
 
     /// Ensure every assistant message with `tool_calls` is immediately followed
-    /// by one `tool` message per tool call id. Missing results from an
-    /// interrupted turn/crash get a synthetic "Error: tool call interrupted"
-    /// result so resumed histories stay valid for OpenAI-compatible APIs.
-    /// Existing matching results are preserved and not duplicated.
+    /// by exactly one `tool` message per tool call id, in tool_call order.
+    /// Missing results from an interrupted turn/crash get a synthetic
+    /// "Error: tool call interrupted" result so resumed histories stay valid
+    /// for OpenAI-compatible APIs. The first matching result is preserved;
+    /// duplicate results for a call id are ignored. Orphan results (ids not in
+    /// the preceding assistant `tool_calls`) are converted into non-tool user
+    /// history notes placed after the block instead of leaving invalid `tool`
+    /// role entries.
     fn repair_tool_call_results(messages: Vec<Message>) -> Vec<Message> {
         let mut out = Vec::with_capacity(messages.len());
+        let mut orphan_note_ids: Vec<String> = Vec::new();
         let mut i = 0;
         while i < messages.len() {
+            if messages[i].role == "tool" {
+                let id = tool_result_id(&messages[i]).to_string();
+                if !orphan_note_ids.contains(&id) {
+                    orphan_note_ids.push(id);
+                    out.push(orphan_tool_result_note(&messages[i]));
+                }
+                i += 1;
+                continue;
+            }
             let msg = &messages[i];
             out.push(msg.clone());
             i += 1;
@@ -683,11 +733,29 @@ impl Session {
                     ));
                 }
             }
-            // Preserve any unmatched tool results so no history is dropped.
+            // Handle remaining results: duplicates for calls already satisfied
+            // are dropped; ids not in this block become non-tool history notes
+            // after the block so the history stays API-valid.
+            let call_ids: Vec<&str> = tool_calls.iter().map(|tc| tc.id.as_str()).collect();
+            let mut block_orphans: Vec<String> = Vec::new();
             for (j, m) in existing.into_iter().enumerate() {
-                if !used[j] {
-                    out.push(m);
+                if used[j] {
+                    continue;
                 }
+                let id = tool_result_id(&m);
+                if call_ids.contains(&id) {
+                    // Duplicate result for a call that already has one: ignore.
+                    continue;
+                }
+                if block_orphans.iter().any(|seen| seen == id)
+                    || orphan_note_ids.iter().any(|seen| seen == id)
+                {
+                    // Duplicate orphan result: ignore.
+                    continue;
+                }
+                block_orphans.push(id.to_string());
+                orphan_note_ids.push(id.to_string());
+                out.push(orphan_tool_result_note(&m));
             }
         }
         out
@@ -726,7 +794,7 @@ impl Session {
             };
             let file_size = metadata.len();
 
-            let content = match std::fs::read_to_string(&path) {
+            let content = match std::fs::read(&path) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
@@ -737,11 +805,14 @@ impl Session {
             let mut persisted_title = None;
             let mut first_user = None;
 
-            for line in content.lines() {
-                let line = line.trim();
+            for (_, _, bytes, _) in split_raw_lines(&content) {
+                let line = bytes.trim_ascii();
                 if line.is_empty() {
                     continue;
                 }
+                let Ok(line) = std::str::from_utf8(line) else {
+                    continue;
+                };
                 if let Ok(entry) = serde_json::from_str::<SessionEntry>(line) {
                     if !matches!(
                         &entry,
@@ -781,6 +852,19 @@ impl Session {
         sessions.sort_by(|a, b| b.started_at.cmp(&a.started_at));
         Ok(sessions)
     }
+}
+
+/// Stable id used when rewriting a tool result as a history note.
+fn tool_result_id(message: &Message) -> &str {
+    message.tool_call_id.as_deref().unwrap_or("unknown")
+}
+
+/// Convert an orphan tool result (whose id is not in the preceding assistant
+/// `tool_calls`) into a non-tool user history note.
+fn orphan_tool_result_note(message: &Message) -> Message {
+    let id = tool_result_id(message);
+    let content = message.content.as_deref().unwrap_or_default();
+    Message::user(format!("[orphan tool result {}]: {}", id, content))
 }
 
 /// Truncate a prompt into a short session title.
@@ -1363,5 +1447,157 @@ mod tests {
                 .iter()
                 .any(|m| m.content.as_deref() == Some("Error: tool call interrupted"))
         );
+    }
+
+    #[test]
+    fn load_and_resume_ignore_torn_multibyte_final_line() {
+        use std::io::Write;
+        let (_dir, sdir) = setup_test_sessions_dir();
+        let mut session = Session::new_in_dir("m", &sdir, None).unwrap();
+        session.append(&Message::user("hello")).unwrap();
+        let id = session.id().to_string();
+        let path = session.path().clone();
+        drop(session);
+
+        // Simulate a crash mid-append that cuts the multibyte UTF-8 sequence
+        // for "é" (0xC3 0xA9) after its first byte, leaving invalid UTF-8.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"{\"type\":\"assistant\",\"content\":\"caf\xc3")
+                .unwrap();
+        }
+        assert!(std::str::from_utf8(&std::fs::read(&path).unwrap()).is_err());
+
+        // Load tolerates the torn final line despite the invalid UTF-8.
+        let entries = Session::load_from_dir(&id, &sdir).unwrap();
+        assert_eq!(entries.len(), 2); // meta + user
+        let messages = Session::entries_to_messages(&entries);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content.as_deref(), Some("hello"));
+
+        // Resume truncates the torn bytes and appends cleanly.
+        let (mut resumed, entries) = Session::resume_from_dir(&id, &sdir).unwrap();
+        assert_eq!(entries.len(), 2);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(
+            std::str::from_utf8(&raw).is_ok(),
+            "repaired file must be valid UTF-8"
+        );
+        assert!(raw.ends_with(b"\n"));
+        assert!(!raw.windows(3).any(|w| w == &b"caf"[..]));
+
+        resumed.append(&Message::assistant("café 你好")).unwrap();
+        let reloaded = Session::load_from_dir(&id, &sdir).unwrap();
+        assert_eq!(reloaded.len(), 3);
+        assert!(
+            matches!(reloaded.last(), Some(SessionEntry::Assistant { content }) if content == "café 你好")
+        );
+    }
+
+    #[test]
+    fn load_errors_on_invalid_utf8_middle_line_with_line_number_only() {
+        let (_dir, sdir) = setup_test_sessions_dir();
+        std::fs::create_dir_all(&sdir).unwrap();
+        let path = sdir.join("badutf8.jsonl");
+        let mut content = Vec::new();
+        content.extend_from_slice(b"{\"type\":\"meta\",\"model\":\"m\",\"started_at\":\"t\"}\n");
+        content.extend_from_slice(b"{\"type\":\"user\",\"content\":\"SECRET");
+        content.push(0xff);
+        content.extend_from_slice(b"\"}\n");
+        content.extend_from_slice(b"{\"type\":\"assistant\",\"content\":\"ok\"}\n");
+        std::fs::write(&path, content).unwrap();
+
+        let err = Session::load_from_dir("badutf8", &sdir).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("line 2"), "err: {}", msg);
+        assert!(!msg.contains("SECRET"), "leaked: {}", msg);
+    }
+
+    #[test]
+    fn entries_to_messages_handles_duplicate_and_orphan_tool_results() {
+        let entries = vec![
+            SessionEntry::ToolCall {
+                id: "a".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            SessionEntry::ToolCall {
+                id: "b".into(),
+                name: "list_directory".into(),
+                arguments: "{}".into(),
+            },
+            SessionEntry::ToolResult {
+                id: "b".into(),
+                content: "result b".into(),
+            },
+            SessionEntry::ToolResult {
+                id: "a".into(),
+                content: "result a".into(),
+            },
+            SessionEntry::ToolResult {
+                id: "b".into(),
+                content: "duplicate b".into(),
+            },
+            SessionEntry::ToolResult {
+                id: "orphan".into(),
+                content: "stray".into(),
+            },
+            SessionEntry::Assistant {
+                content: "done".into(),
+            },
+        ];
+        let messages = Session::entries_to_messages(&entries);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0].role, "assistant");
+        // Results are emitted in tool_call order: a then b.
+        assert_eq!(messages[1].role, "tool");
+        assert_eq!(messages[1].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(messages[1].content.as_deref(), Some("result a"));
+        assert_eq!(messages[2].role, "tool");
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("b"));
+        assert_eq!(messages[2].content.as_deref(), Some("result b"));
+        // Duplicate result for b is dropped; orphan becomes a user note after
+        // the tool block (never an invalid standalone `tool` role entry).
+        assert_eq!(messages[3].role, "user");
+        assert_eq!(
+            messages[3].content.as_deref(),
+            Some("[orphan tool result orphan]: stray")
+        );
+        assert_eq!(messages[4].role, "assistant");
+        assert_eq!(messages[4].content.as_deref(), Some("done"));
+        assert!(
+            !messages
+                .iter()
+                .any(|m| m.content.as_deref() == Some("duplicate b"))
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("b"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn entries_to_messages_converts_top_level_orphan_tool_result() {
+        let entries = vec![
+            SessionEntry::User {
+                content: "hi".into(),
+            },
+            SessionEntry::ToolResult {
+                id: "loose".into(),
+                content: "stray".into(),
+            },
+        ];
+        let messages = Session::entries_to_messages(&entries);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[1].role, "user");
+        assert_eq!(
+            messages[1].content.as_deref(),
+            Some("[orphan tool result loose]: stray")
+        );
+        assert!(messages.iter().all(|m| m.role != "tool"));
     }
 }

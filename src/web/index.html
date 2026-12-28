@@ -71,6 +71,8 @@
     cursor: pointer;
   }
   #statusbar button:hover { border-color: var(--cyan); color: var(--cyan); }
+  #statusbar button:disabled { opacity: .4; cursor: default; }
+  #statusbar button:disabled:hover { border-color: var(--border); color: var(--fg); }
   #statusbar .spacer { flex: 1; }
   #sessionTitle { color: var(--dim); font-size: 12px; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #titleBtn {
@@ -277,6 +279,7 @@
     <button id="tokenBtn" title="Set the API token (stored in localStorage)">🔑</button>
     <button id="undoBtn" title="Undo last exchange">Undo</button>
     <button id="retryBtn" title="Retry last user message">Retry</button>
+    <button id="stopBtn" title="Stop the current turn" disabled>Stop</button>
     <button id="clearBtn" title="Start a new session">New session</button>
   </div>
   <div id="content">
@@ -314,6 +317,7 @@
   const toolListEl = $("toolList");
   const inputEl = $("input");
   const sendBtn = $("send");
+  const stopBtn = $("stopBtn");
   const modelSel = $("modelSel");
   const sessionSel = $("sessionSel");
 
@@ -499,6 +503,7 @@
     body.className = "bubble";
     const card = document.createElement("div");
     card.className = "approval-card";
+    card.dataset.approval = "pending";
 
     const title = document.createElement("div");
     title.innerHTML = "⚠ approval required: <span class=\"approval-name\">" + esc(ev.name) + "()</span>";
@@ -537,17 +542,22 @@
           });
         })
         .then((j) => {
+          if (card.dataset.approval === "ended") return;
+          card.dataset.approval = "decided";
           if (approve) approveBtn.textContent = "Approved";
           else rejectBtn.textContent = "Rejected";
           setStatus("", "");
         })
         .catch((e) => {
           // The decision never reached the server — don't claim it did.
-          // Re-enable so the user can retry (the agent is still waiting).
-          approveBtn.disabled = false;
-          rejectBtn.disabled = false;
-          approveBtn.textContent = "Approve";
-          rejectBtn.textContent = "Reject";
+          // Re-enable so the user can retry (the agent is still waiting),
+          // unless the turn already ended (stale card stays disabled).
+          if (card.dataset.approval !== "ended") {
+            approveBtn.disabled = false;
+            rejectBtn.disabled = false;
+            approveBtn.textContent = "Approve";
+            rejectBtn.textContent = "Reject";
+          }
           setStatus("approval failed — decision NOT delivered: " + ((e && e.message) || String(e)), "error");
         });
     };
@@ -653,11 +663,29 @@
   function setInputLocked(locked) {
     sendBtn.disabled = locked || !inputEl.value.trim();
     inputEl.disabled = locked;
+    stopBtn.disabled = !locked;
     if (!locked) inputEl.focus();
+  }
+
+  // Any approval cards still awaiting a decision can no longer be acted on
+  // once the turn/stream ends — disable them and mark them as ended so stale
+  // clicks cannot be attempted.
+  function endPendingApprovals() {
+    const cards = messagesEl.querySelectorAll(".approval-card");
+    cards.forEach((card) => {
+      if (card.dataset.approval !== "pending") return;
+      card.dataset.approval = "ended";
+      card.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+      const noteEl = document.createElement("span");
+      noteEl.className = "approval-pending";
+      noteEl.textContent = "turn ended";
+      card.appendChild(noteEl);
+    });
   }
 
   function finish() {
     busy = false;
+    endPendingApprovals();
     if (streamRow) {
       streamRow.cursor.remove();
       streamRow = null;
@@ -690,8 +718,12 @@
   function retry() {
     if (busy) return;
     if (!lastUser) { setStatus("nothing to retry", "error"); return; }
-    addRow("user", esc(lastUser) + ' <span class="note">(retry)</span>');
-    startStream("/api/chat/retry", {});
+    const row = addRow("user", esc(lastUser) + ' <span class="note">(retry)</span>');
+    startStream("/api/chat/retry", {}, {
+      onRejected: () => {
+        if (row && row.parentNode) row.remove();
+      },
+    });
   }
 
   function removeLastExchange() {
@@ -705,7 +737,11 @@
 
   function undo() {
     if (busy) return;
-    fetch("/api/undo", { method: "POST", headers: headersWithAuth() })
+    fetch("/api/undo", {
+      method: "POST",
+      headers: headersWithAuth({ "Content-Type": "application/json" }),
+      body: "{}",
+    })
       .then((r) => {
         if (isUnauthorized(r)) { handleUnauthorized(); throw new Error("unauthorized"); }
         return r.json();
@@ -725,7 +761,11 @@
   function clearChat() {
     if (busy) return;
     if (!confirm("Start a new session? The current one is kept on disk.")) return;
-    fetch("/api/clear", { method: "POST", headers: headersWithAuth() })
+    fetch("/api/clear", {
+      method: "POST",
+      headers: headersWithAuth({ "Content-Type": "application/json" }),
+      body: "{}",
+    })
       .then((r) => {
         if (isUnauthorized(r)) { handleUnauthorized(); throw new Error("unauthorized"); }
         return r.json();
@@ -803,6 +843,37 @@
         busy = false;
         setInputLocked(false);
         setStatus("resume: " + ((e && e.message) || String(e)), "error");
+      });
+  }
+
+  function stopTurn() {
+    if (!busy) return;
+    stopBtn.disabled = true;
+    setStatus("stopping…", "busy");
+    fetch("/api/stop", {
+      method: "POST",
+      headers: headersWithAuth({ "Content-Type": "application/json" }),
+      body: "{}",
+    })
+      .then((r) => {
+        if (isUnauthorized(r)) { handleUnauthorized(); throw new Error("unauthorized"); }
+        return r.json();
+      })
+      .then((j) => {
+        if (!busy) return;
+        if (j && j.ok && j.stopped) {
+          setStatus("stopping…", "busy");
+        } else if (j && j.error) {
+          setStatus("stop: " + j.error, "error");
+          stopBtn.disabled = false;
+        } else {
+          if (j && j.message) setStatus(j.message, "");
+          stopBtn.disabled = false;
+        }
+      })
+      .catch((e) => {
+        if (busy) stopBtn.disabled = false;
+        setStatus("stop: " + ((e && e.message) || String(e)), "error");
       });
   }
 
@@ -983,6 +1054,7 @@
   sessionSel.addEventListener("change", () => { if (sessionSel.value) resumeSession(sessionSel.value); });
   $("undoBtn").addEventListener("click", undo);
   $("retryBtn").addEventListener("click", retry);
+  $("stopBtn").addEventListener("click", stopTurn);
   $("clearBtn").addEventListener("click", clearChat);
   $("titleBtn").addEventListener("click", renameSession);
   $("tokenBtn").addEventListener("click", setToken);

@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -46,6 +46,12 @@ const MAX_RESTARTS: u32 = 3;
 
 /// Cooldown after a failed restart before trying again.
 const RESTART_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// Maximum size of a single line read from a stdio MCP server.
+const MAX_MCP_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum size of the text returned from an MCP tool call.
+const MCP_TOOL_RESULT_MAX_BYTES: usize = 10 * 1024 * 1024;
 
 /// Maximum HTTP MCP response body size (direct JSON or total SSE stream bytes).
 const MCP_HTTP_BODY_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -108,6 +114,10 @@ pub struct McpToolDef {
 enum McpTransport {
     Stdio {
         child: Box<Child>,
+        /// Process id captured at spawn time. On Unix the child is spawned as
+        /// its own process group leader, so this is also the pgid used to kill
+        /// the whole tree.
+        pid: Option<u32>,
         /// Serializes request/response cycles and notifications per server so
         /// concurrent calls cannot consume each other's responses.
         io: Mutex<()>,
@@ -201,11 +211,17 @@ async fn connect_stdio(name: &str, config: &McpServerConfig) -> Result<McpTransp
         .envs(&env_vars)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning MCP server '{}': {}", name, command))?;
+    // Capture the pid before the child can be polled to completion; on Unix it
+    // doubles as the process group id.
+    let pid = child.id();
 
     let stdin = child
         .stdin
@@ -218,6 +234,7 @@ async fn connect_stdio(name: &str, config: &McpServerConfig) -> Result<McpTransp
 
     Ok(McpTransport::Stdio {
         child: Box::new(child),
+        pid,
         io: Mutex::new(()),
         stdin: Mutex::new(stdin),
         stdout: Mutex::new(BufReader::new(stdout)),
@@ -381,13 +398,65 @@ impl McpTransport {
         }
     }
 
-    /// Force-terminate the transport. Kills the process for stdio, no-op for HTTP.
+    /// Force-terminate the transport. Kills the process (and, on Unix, its
+    /// process group) for stdio; no-op for HTTP.
     async fn terminate(&mut self) {
         match self {
-            McpTransport::Stdio { child, .. } => {
+            McpTransport::Stdio { child, pid, .. } => {
+                kill_process_group(*pid);
                 let _ = child.kill().await;
             }
             McpTransport::Http { .. } => {}
+        }
+    }
+}
+
+/// Kill the Unix process group led by `pid` (negative-pid kill). No-op on
+/// non-Unix or when the pid is unknown; errors (e.g. ESRCH when the group is
+/// already gone) are ignored.
+fn kill_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        // SAFETY: kill(2) is safe to call with any pid; failure is ignored.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+/// Read a single newline-terminated line from `reader`, capped at `max_bytes`
+/// including the line terminator. Returns `Ok(None)` at EOF when no bytes
+/// remain. Unlike `read_line`, this bounds allocation so a misbehaving stdio
+/// server cannot OOM the client with an endless newline-less line.
+async fn read_line_capped<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .context("reading from MCP server stdout")?;
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(line));
+        }
+        let (consumed, has_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if line.len().saturating_add(consumed) > max_bytes {
+            anyhow::bail!("MCP server line exceeded maximum of {} bytes", max_bytes);
+        }
+        line.extend_from_slice(&available[..consumed]);
+        reader.consume(consumed);
+        if has_newline {
+            return Ok(Some(line));
         }
     }
 }
@@ -418,19 +487,19 @@ async fn send_stdio(
     // Read lines from stdout until we get a response matching our request ID.
     let mut stdout = stdout.lock().await;
     loop {
-        let mut line = String::new();
-        let bytes_read = stdout
-            .read_line(&mut line)
-            .await
-            .context("reading from MCP server stdout")?;
-
-        if bytes_read == 0 {
-            anyhow::bail!(
-                "MCP server '{}' closed connection (process likely exited)",
-                server_name
-            );
-        }
-
+        let line_bytes = match read_line_capped(&mut *stdout, MAX_MCP_STDIO_LINE_BYTES).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                anyhow::bail!(
+                    "MCP server '{}' closed connection (process likely exited)",
+                    server_name
+                );
+            }
+            Err(e) => {
+                return Err(e.context(format!("reading from MCP server '{}' stdout", server_name)));
+            }
+        };
+        let line = String::from_utf8_lossy(&line_bytes);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1044,6 +1113,12 @@ impl McpManager {
 
     /// Attempt to restart a crashed MCP server.
     async fn restart_server(&mut self, idx: usize) -> Result<()> {
+        self.restart_server_with_cooldown(idx, RESTART_COOLDOWN)
+            .await
+    }
+
+    /// Restart implementation with an explicit cooldown (tests pass zero).
+    async fn restart_server_with_cooldown(&mut self, idx: usize, cooldown: Duration) -> Result<()> {
         let server = &mut self.servers[idx];
 
         // Decay the restart counter when the server has been stable for a
@@ -1066,18 +1141,27 @@ impl McpManager {
             );
         }
 
-        let carried_count = server.restart_count + 1;
+        // Count the attempt before attempting reconnect: a failed
+        // McpServer::new must still consume restart budget, otherwise later
+        // dispatch calls would retry a permanently failing server forever.
+        server.restart_count += 1;
+        server.last_restart = Some(std::time::Instant::now());
+        let carried_count = server.restart_count;
 
         // Terminate old transport
         server.transport.terminate().await;
 
         // Brief cooldown before restarting (stdio only makes sense, but harmless for http)
-        tokio::time::sleep(RESTART_COOLDOWN).await;
+        if !cooldown.is_zero() {
+            tokio::time::sleep(cooldown).await;
+        }
 
         let name = server.name.clone();
         let config = server.config.clone();
 
-        // Re-connect and handshake
+        // Re-connect and handshake. On failure the old (terminated) entry stays
+        // in place with the incremented restart count, so the next dispatch
+        // counts again toward MAX_RESTARTS and eventually gives up.
         let new_server = McpServer::new(&name, &config).await?;
 
         self.servers[idx] = new_server;
@@ -1128,6 +1212,23 @@ impl McpManager {
     }
 }
 
+/// Truncate MCP tool result text to `max_bytes` (on a UTF-8 char boundary)
+/// with a trailing marker, so a huge response cannot blow up memory in the
+/// conversation/tool-result pipeline.
+fn truncate_tool_result_text(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut out = String::with_capacity(cut + 64);
+    out.push_str(&text[..cut]);
+    out.push_str("\n… [truncated: MCP tool result exceeded maximum size]");
+    out
+}
+
 /// Extract text content from an MCP tools/call response.
 /// Handles the standard format and respects the isError field.
 fn extract_tool_result_text(result: &Value) -> String {
@@ -1154,18 +1255,22 @@ fn extract_tool_result_text(result: &Value) -> String {
         if !texts.is_empty() {
             let text = texts.join("\n");
             if is_error {
-                return format!("MCP tool error: {}", text);
+                return truncate_tool_result_text(
+                    &format!("MCP tool error: {}", text),
+                    MCP_TOOL_RESULT_MAX_BYTES,
+                );
             }
-            return text;
+            return truncate_tool_result_text(&text, MCP_TOOL_RESULT_MAX_BYTES);
         }
     }
 
     // Fallback: return the raw JSON if format is unexpected
     if let Some(text) = result.as_str() {
-        return text.to_string();
+        return truncate_tool_result_text(text, MCP_TOOL_RESULT_MAX_BYTES);
     }
 
-    serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string())
+    let pretty = serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string());
+    truncate_tool_result_text(&pretty, MCP_TOOL_RESULT_MAX_BYTES)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1176,7 +1281,8 @@ struct ToolsListResponse {
 impl Drop for McpTransport {
     fn drop(&mut self) {
         match self {
-            McpTransport::Stdio { child, .. } => {
+            McpTransport::Stdio { child, pid, .. } => {
+                kill_process_group(*pid);
                 let _ = child.start_kill();
             }
             McpTransport::Http { .. } => {}
@@ -1404,6 +1510,109 @@ mod tests {
         assert!(err.to_string().contains("maximum of 5 bytes"));
         assert_eq!(buf, b"hello");
         assert!(push_capped(&mut buf, b"", 5).is_ok());
+    }
+
+    #[tokio::test]
+    async fn read_line_capped_reads_lines_and_enforces_limit() {
+        let data: &[u8] = b"hello\nworld\n";
+        let mut reader = BufReader::new(data);
+        assert_eq!(
+            read_line_capped(&mut reader, 16).await.unwrap().unwrap(),
+            b"hello\n"
+        );
+        assert_eq!(
+            read_line_capped(&mut reader, 16).await.unwrap().unwrap(),
+            b"world\n"
+        );
+        assert!(read_line_capped(&mut reader, 16).await.unwrap().is_none());
+
+        // A final line without a newline is returned at EOF.
+        let partial: &[u8] = b"no-newline";
+        let mut reader = BufReader::new(partial);
+        assert_eq!(
+            read_line_capped(&mut reader, 32).await.unwrap().unwrap(),
+            b"no-newline"
+        );
+        assert!(read_line_capped(&mut reader, 32).await.unwrap().is_none());
+
+        // Over-long line (no newline within the cap) errors instead of growing.
+        let long: Vec<u8> = vec![b'a'; 32];
+        let mut reader = BufReader::new(long.as_slice());
+        let err = read_line_capped(&mut reader, 16).await.unwrap_err();
+        assert!(err.to_string().contains("maximum of 16 bytes"));
+
+        // Limit includes the trailing newline.
+        let mut reader = BufReader::new(&b"abcde\n"[..]);
+        assert!(read_line_capped(&mut reader, 5).await.is_err());
+    }
+
+    #[test]
+    fn truncate_tool_result_text_caps_with_marker_on_char_boundary() {
+        assert_eq!(truncate_tool_result_text("short", 10), "short");
+        let capped = truncate_tool_result_text("hello world", 5);
+        assert!(capped.starts_with("hello"));
+        assert!(capped.contains("truncated"));
+        // Multi-byte char straddling the cap is not split.
+        let capped = truncate_tool_result_text("aéb", 2);
+        assert!(capped.starts_with('a'));
+        assert!(capped.contains("truncated"));
+    }
+
+    #[tokio::test]
+    async fn failed_restart_attempts_count_toward_max_restarts() {
+        let http_config = McpServerConfig {
+            command: None,
+            args: vec![],
+            env: HashMap::new(),
+            url: Some("http://localhost:1/mcp".to_string()),
+            headers: HashMap::new(),
+            overlay: true,
+        };
+        let transport = connect_http("srv", &http_config).await.unwrap();
+        let fail_config = McpServerConfig {
+            command: Some("enchanter-nonexistent-mcp-server-binary-for-test".to_string()),
+            args: vec![],
+            env: HashMap::new(),
+            url: None,
+            headers: HashMap::new(),
+            overlay: true,
+        };
+        let server = McpServer {
+            name: "srv".into(),
+            transport,
+            next_id: Mutex::new(1),
+            tools: Vec::new(),
+            config: fail_config,
+            restart_count: 0,
+            last_restart: None,
+        };
+        let mut mgr = McpManager {
+            servers: vec![server],
+        };
+
+        for attempt in 1..=MAX_RESTARTS {
+            let err = mgr
+                .restart_server_with_cooldown(0, Duration::ZERO)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("spawning MCP server"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(mgr.servers[0].restart_count, attempt);
+            assert!(mgr.servers[0].last_restart.is_some());
+        }
+
+        // Budget exhausted: no further reconnect attempt is made.
+        let err = mgr
+            .restart_server_with_cooldown(0, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("exceeded maximum restart attempts")
+        );
+        assert_eq!(mgr.servers[0].restart_count, MAX_RESTARTS);
     }
 
     #[test]

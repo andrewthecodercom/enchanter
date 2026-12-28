@@ -374,7 +374,8 @@ pub struct SecurityConfig {
 
 impl SecurityConfig {
     /// Resolve allowed_paths: if empty, defaults to the current working
-    /// directory. Expands ~ and environment variables, canonicalizes all paths.
+    /// directory. Expands a leading `~` and canonicalizes paths when possible
+    /// (environment variables are not expanded here).
     pub fn resolve(&self) -> Vec<PathBuf> {
         if self.allowed_paths.is_empty() {
             // Default: current working directory (canonicalized when possible)
@@ -440,21 +441,14 @@ impl Config {
         }
         let contents = std::fs::read_to_string(&path)
             .with_context(|| format!("reading config from {}", path.display()))?;
-        let config: Config = serde_yaml::from_str(&contents)
-            .with_context(|| format!("parsing config YAML from {}", path.display()))?;
-        config.validate_version()?;
-        Ok(config)
+        Self::from_yaml_str(&contents)
+            .with_context(|| format!("parsing config YAML from {}", path.display()))
     }
 
-    /// Load config from a specific path (used by project overlay).
-    pub fn load_from(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Config::default());
-        }
-        let contents = std::fs::read_to_string(path)
-            .with_context(|| format!("reading config from {}", path.display()))?;
-        let config: Config = serde_yaml::from_str(&contents)
-            .with_context(|| format!("parsing config YAML from {}", path.display()))?;
+    /// Parse and validate config YAML that has already been read into memory
+    /// (used by project overlays after their bounded no-follow read).
+    pub fn from_yaml_str(contents: &str) -> Result<Self> {
+        let config: Config = serde_yaml::from_str(contents).context("parsing config YAML")?;
         config.validate_version()?;
         Ok(config)
     }

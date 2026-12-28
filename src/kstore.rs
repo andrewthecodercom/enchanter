@@ -24,6 +24,12 @@ use crate::home;
 /// Maximum size (bytes) of an overlay kstore.json accepted for reading.
 const OVERLAY_KSTORE_FILE_MAX: u64 = 1024 * 1024;
 
+/// Character budget for the knowledge block injected into the system prompt.
+const MAX_KNOWLEDGE_PROMPT_CHARS: usize = 16_000;
+
+/// Suffix added when the knowledge prompt block is truncated.
+const KNOWLEDGE_TRUNCATION_MARKER: &str = "\n… [knowledge truncated]";
+
 /// Private file mode for kstore.json (owner read/write only).
 #[cfg(unix)]
 const PRIVATE_FILE_MODE: u32 = 0o600;
@@ -187,7 +193,7 @@ impl std::str::FromStr for Category {
 }
 
 /// A single knowledge entry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgeEntry {
     pub key: String,
     pub value: String,
@@ -220,38 +226,119 @@ pub struct KnowledgeStore {
     /// `save()` never drops global data when a project key overrides it.
     #[serde(skip)]
     shadowed_globals: HashMap<String, KnowledgeEntry>,
+    /// Snapshot of the global (non-overlay) entries as last loaded/saved,
+    /// used by `save()` to merge this store's changes with concurrent writers.
+    #[serde(skip)]
+    base_entries: HashMap<String, KnowledgeEntry>,
 }
 
 impl KnowledgeStore {
     /// Load the knowledge store from disk. Returns empty store if file doesn't exist.
     pub fn load() -> Result<Self> {
-        let path = kstore_path();
+        Self::load_from_path(&kstore_path())
+    }
+
+    fn load_from_path(path: &std::path::Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        let store: KnowledgeStore = serde_json::from_str(&content)
+        let content =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut store: KnowledgeStore = serde_json::from_str(&content)
             .with_context(|| format!("parsing {}", path.display()))?;
+        // Snapshot the global entries loaded from disk before any overlay merge
+        // (merge_from_dir is called after load) for merge-on-save.
+        store.base_entries = store.entries.clone();
         Ok(store)
     }
 
     /// Save the knowledge store to disk. Overlay-only entries (merged from a
     /// project's kstore.json this session) are excluded — the global file must
     /// not accumulate project-scoped facts.
-    pub fn save(&self) -> Result<()> {
+    ///
+    /// Save is merge-on-save under an advisory lock: changes to global keys are
+    /// merged against `base_entries` into the latest on-disk store, so two
+    /// stores loaded from the same file can each store different keys without
+    /// clobbering one another.
+    pub fn save(&mut self) -> Result<()> {
         let dir = knowledge_dir();
-        ensure_private_dir(&dir)?;
-        let path = kstore_path();
-        let persistable = Self {
-            entries: self.entries_for_save(),
-            overlay_keys: Default::default(),
-            shadowed_globals: Default::default(),
-        };
-        let content =
-            serde_json::to_string_pretty(&persistable).context("serializing knowledge store")?;
-        write_private_file(&path, &content)?;
-        Ok(())
+        self.save_in(&dir)
+    }
+
+    fn save_in(&mut self, dir: &std::path::Path) -> Result<()> {
+        ensure_private_dir(dir)?;
+        let path = dir.join("kstore.json");
+        let lock_path = dir.join("kstore.lock");
+        home::with_file_lock(&lock_path, || {
+            let mut disk = match std::fs::read_to_string(&path) {
+                Ok(content) => match serde_json::from_str::<KnowledgeStore>(&content) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!(
+                            "warning: existing knowledge store {} is corrupt ({}); overwriting with in-memory entries",
+                            path.display(),
+                            e
+                        );
+                        KnowledgeStore {
+                            entries: self.entries_for_save(),
+                            ..Default::default()
+                        }
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => KnowledgeStore::default(),
+                Err(e) => {
+                    return Err(anyhow::anyhow!("reading {}: {}", path.display(), e));
+                }
+            };
+
+            // Apply our changes to non-overlay keys relative to the snapshot.
+            for (key, entry) in &self.entries {
+                if self.overlay_keys.contains(key) {
+                    continue;
+                }
+                let changed = self.base_entries.get(key) != Some(entry);
+                if changed {
+                    disk.entries.insert(key.clone(), entry.clone());
+                }
+            }
+            // Apply our deletions of global keys relative to the snapshot,
+            // skipping keys currently hidden by an overlay override so a
+            // concurrent global value is preserved.
+            for key in self.base_entries.keys() {
+                if self.overlay_keys.contains(key) {
+                    continue;
+                }
+                if !self.entries.contains_key(key) {
+                    disk.entries.remove(key);
+                }
+            }
+
+            let persistable = KnowledgeStore {
+                entries: disk.entries.clone(),
+                ..Default::default()
+            };
+            let content = serde_json::to_string_pretty(&persistable)
+                .context("serializing knowledge store")?;
+            write_private_file(&path, &content)?;
+
+            // Rebuild in-memory state from the merged global entries plus the
+            // overlay entries we still hold.
+            let merged_globals = disk.entries.clone();
+            self.shadowed_globals.clear();
+            let mut entries = merged_globals.clone();
+            for key in &self.overlay_keys {
+                let Some(overlay_entry) = self.entries.get(key).cloned() else {
+                    continue;
+                };
+                if let Some(global) = merged_globals.get(key) {
+                    self.shadowed_globals.insert(key.clone(), global.clone());
+                }
+                entries.insert(key.clone(), overlay_entry);
+            }
+            self.base_entries = merged_globals;
+            self.entries = entries;
+            Ok(())
+        })
     }
 
     /// Entries that belong in the global kstore.json: current non-overlay
@@ -296,8 +383,20 @@ impl KnowledgeStore {
     }
 
     /// Remove a fact by key. Returns true if it existed.
+    ///
+    /// For a key currently overridden by a project overlay, forgetting removes
+    /// only the overlay override: a shadowed global entry is restored (and
+    /// remains visible), while an overlay-only entry is removed from the
+    /// session view. For a global key, the entry is removed from the store.
     pub fn forget(&mut self, key: &str) -> bool {
-        self.overlay_keys.remove(key);
+        if self.overlay_keys.remove(key) {
+            if let Some(original) = self.shadowed_globals.remove(key) {
+                self.entries.insert(key.to_string(), original);
+            } else {
+                self.entries.remove(key);
+            }
+            return true;
+        }
         self.shadowed_globals.remove(key);
         self.entries.remove(key).is_some()
     }
@@ -351,7 +450,7 @@ impl KnowledgeStore {
             }
         }
 
-        lines.join("\n")
+        bound_knowledge_prompt(&lines.join("\n"))
     }
 
     /// Merge entries from a project-level kstore overlay.
@@ -359,37 +458,19 @@ impl KnowledgeStore {
     /// Returns the number of entries overridden.
     pub fn merge_from_dir(&mut self, dir: &std::path::Path) -> Result<usize> {
         let path = dir.join("kstore.json");
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => return Ok(0),
-        };
-        if !meta.file_type().is_file() {
-            eprintln!(
-                "warning: skipping project overlay file {} (not a regular file)",
-                path.display()
-            );
-            return Ok(0);
-        }
-        if meta.len() > OVERLAY_KSTORE_FILE_MAX {
-            eprintln!(
-                "warning: skipping project overlay file {} ({} bytes exceeds {} byte limit)",
-                path.display(),
-                meta.len(),
-                OVERLAY_KSTORE_FILE_MAX
-            );
-            return Ok(0);
-        }
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!(
-                    "warning: skipping project overlay file {}: {}",
-                    path.display(),
-                    e
-                );
-                return Ok(0);
-            }
-        };
+        let content =
+            match home::read_regular_file_bounded(dir, "kstore.json", OVERLAY_KSTORE_FILE_MAX) {
+                Ok(Some(c)) => c,
+                Ok(None) => return Ok(0),
+                Err(e) => {
+                    eprintln!(
+                        "warning: skipping project overlay file {}: {}",
+                        path.display(),
+                        e
+                    );
+                    return Ok(0);
+                }
+            };
         let project_store: KnowledgeStore = match serde_json::from_str(&content) {
             Ok(s) => s,
             Err(e) => {
@@ -422,6 +503,19 @@ impl KnowledgeStore {
 
         Ok(overridden)
     }
+}
+
+/// Bound the knowledge prompt block to `MAX_KNOWLEDGE_PROMPT_CHARS`, keeping
+/// the leading entries on a char boundary and appending a truncation marker.
+fn bound_knowledge_prompt(text: &str) -> String {
+    let total = text.chars().count();
+    if total <= MAX_KNOWLEDGE_PROMPT_CHARS {
+        return text.to_string();
+    }
+    let marker_chars = KNOWLEDGE_TRUNCATION_MARKER.chars().count();
+    let keep = MAX_KNOWLEDGE_PROMPT_CHARS.saturating_sub(marker_chars);
+    let head: String = text.chars().take(keep).collect();
+    format!("{head}{KNOWLEDGE_TRUNCATION_MARKER}")
 }
 
 fn knowledge_dir() -> PathBuf {
@@ -544,6 +638,22 @@ mod tests {
         assert!(formatted.contains("project.rust_version: 1.85"));
         assert!(formatted.contains("[preference]"));
         assert!(formatted.contains("user.style: minimal comments"));
+    }
+
+    #[test]
+    fn format_for_prompt_is_bounded_for_huge_stores() {
+        let mut store = KnowledgeStore::default();
+        for i in 0..200 {
+            store.store(
+                &format!("huge.key{i:04}"),
+                &"v".repeat(200),
+                Category::Fact,
+                Source::Told,
+            );
+        }
+        let formatted = store.format_for_prompt();
+        assert_eq!(formatted.chars().count(), MAX_KNOWLEDGE_PROMPT_CHARS);
+        assert!(formatted.ends_with(KNOWLEDGE_TRUNCATION_MARKER));
     }
 
     #[test]
@@ -694,7 +804,7 @@ mod tests {
     }
 
     #[test]
-    fn forget_removes_shadowed_global() {
+    fn forget_overlay_restores_shadowed_global() {
         let mut global = KnowledgeStore::default();
         global.store(
             "environment.rust_version",
@@ -715,6 +825,75 @@ mod tests {
         std::fs::write(dir.path().join("kstore.json"), json).unwrap();
 
         global.merge_from_dir(dir.path()).unwrap();
+        assert_eq!(
+            global.get("environment.rust_version").unwrap().value,
+            "project-1.86"
+        );
+        // Forgetting an overlay override preserves and restores the global.
+        assert!(global.forget("environment.rust_version"));
+        assert_eq!(
+            global.get("environment.rust_version").unwrap().value,
+            "1.84"
+        );
+        assert_eq!(
+            global.entries_for_save()["environment.rust_version"].value,
+            "1.84"
+        );
+    }
+
+    #[test]
+    fn forget_overlay_only_removes_overlay_entry() {
+        let mut global = KnowledgeStore::default();
+        global.store("user.name", "Andrew", Category::Fact, Source::Told);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = KnowledgeStore::default();
+        project.store(
+            "project.only",
+            "overlay-only",
+            Category::Project,
+            Source::Told,
+        );
+        let json = serde_json::to_string_pretty(&project).unwrap();
+        std::fs::write(dir.path().join("kstore.json"), json).unwrap();
+
+        global.merge_from_dir(dir.path()).unwrap();
+        assert!(global.get("project.only").is_some());
+        assert!(global.forget("project.only"));
+        assert!(global.get("project.only").is_none());
+        assert!(!global.forget("project.only"));
+        assert_eq!(global.get("user.name").unwrap().value, "Andrew");
+    }
+
+    #[test]
+    fn forget_global_after_overlay_removed() {
+        let mut global = KnowledgeStore::default();
+        global.store(
+            "environment.rust_version",
+            "1.84",
+            Category::Environment,
+            Source::Told,
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = KnowledgeStore::default();
+        project.store(
+            "environment.rust_version",
+            "project-1.86",
+            Category::Environment,
+            Source::Told,
+        );
+        let json = serde_json::to_string_pretty(&project).unwrap();
+        std::fs::write(dir.path().join("kstore.json"), json).unwrap();
+
+        global.merge_from_dir(dir.path()).unwrap();
+        // First forget drops the overlay override and restores the global.
+        assert!(global.forget("environment.rust_version"));
+        assert_eq!(
+            global.get("environment.rust_version").unwrap().value,
+            "1.84"
+        );
+        // Second forget now deletes the global itself.
         assert!(global.forget("environment.rust_version"));
         assert!(global.get("environment.rust_version").is_none());
         assert!(
@@ -722,6 +901,101 @@ mod tests {
                 .entries_for_save()
                 .contains_key("environment.rust_version")
         );
+    }
+
+    #[test]
+    fn save_merges_concurrent_stores_loaded_from_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("kstore.json"), r#"{"entries":{}}"#).unwrap();
+        let path = dir.path().join("kstore.json");
+
+        let mut a = KnowledgeStore::load_from_path(&path).unwrap();
+        let mut b = KnowledgeStore::load_from_path(&path).unwrap();
+        a.store("key.a", "from-a", Category::Fact, Source::Told);
+        b.store("key.b", "from-b", Category::Fact, Source::Told);
+
+        a.save_in(dir.path()).unwrap();
+        b.save_in(dir.path()).unwrap();
+
+        let final_store = KnowledgeStore::load_from_path(&path).unwrap();
+        assert_eq!(final_store.get("key.a").unwrap().value, "from-a");
+        assert_eq!(final_store.get("key.b").unwrap().value, "from-b");
+    }
+
+    #[test]
+    fn save_merges_concurrent_updates_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kstore.json");
+        std::fs::write(&path, r#"{"entries":{}}"#).unwrap();
+
+        let mut seed = KnowledgeStore::load_from_path(&path).unwrap();
+        seed.store("key.remove", "old", Category::Fact, Source::Told);
+        seed.store("key.keep", "v1", Category::Fact, Source::Told);
+        seed.save_in(dir.path()).unwrap();
+
+        let mut remover = KnowledgeStore::load_from_path(&path).unwrap();
+        let mut adder = KnowledgeStore::load_from_path(&path).unwrap();
+        assert!(remover.forget("key.remove"));
+        adder.store("key.added", "new", Category::Fact, Source::Told);
+
+        remover.save_in(dir.path()).unwrap();
+        adder.save_in(dir.path()).unwrap();
+
+        let final_store = KnowledgeStore::load_from_path(&path).unwrap();
+        assert!(final_store.get("key.remove").is_none());
+        assert_eq!(final_store.get("key.keep").unwrap().value, "v1");
+        assert_eq!(final_store.get("key.added").unwrap().value, "new");
+    }
+
+    #[test]
+    fn save_skips_overlay_keys_and_preserves_shadowed_global() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kstore.json");
+        std::fs::write(&path, r#"{"entries":{}}"#).unwrap();
+
+        let mut seed = KnowledgeStore::load_from_path(&path).unwrap();
+        seed.store(
+            "environment.rust_version",
+            "1.84",
+            Category::Environment,
+            Source::Told,
+        );
+        seed.store(
+            "environment.os",
+            "linux",
+            Category::Environment,
+            Source::Told,
+        );
+        seed.save_in(dir.path()).unwrap();
+
+        let mut store = KnowledgeStore::load_from_path(&path).unwrap();
+        let overlay_dir = dir.path().join("overlay");
+        std::fs::create_dir_all(&overlay_dir).unwrap();
+        let mut project = KnowledgeStore::default();
+        project.store(
+            "environment.rust_version",
+            "project-1.86",
+            Category::Environment,
+            Source::Told,
+        );
+        project.store("project.only", "overlay", Category::Project, Source::Told);
+        std::fs::write(
+            overlay_dir.join("kstore.json"),
+            serde_json::to_string_pretty(&project).unwrap(),
+        )
+        .unwrap();
+        store.merge_from_dir(&overlay_dir).unwrap();
+        store.store("user.name", "Andrew", Category::Fact, Source::Told);
+        store.save_in(dir.path()).unwrap();
+
+        let final_store = KnowledgeStore::load_from_path(&path).unwrap();
+        assert_eq!(
+            final_store.get("environment.rust_version").unwrap().value,
+            "1.84"
+        );
+        assert_eq!(final_store.get("environment.os").unwrap().value, "linux");
+        assert_eq!(final_store.get("user.name").unwrap().value, "Andrew");
+        assert!(final_store.get("project.only").is_none());
     }
 
     #[test]

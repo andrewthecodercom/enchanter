@@ -2,9 +2,10 @@
 //!
 //! Each line is a JSON event envelope with a schema version, monotonically
 //! increasing sequence number, UTC timestamp, event type, and payload.
-//! Recorded events cover the config snapshot, prompt layer hashes, user and
-//! assistant messages, tool calls and results, memory writes, model changes,
-//! and session summaries.
+//! The recorder has methods for config snapshots, prompt layer hashes, user and
+//! assistant messages, tool calls/results, memory writes, model changes, and
+//! session summaries; current CLI wiring records the config snapshot, prompt
+//! hashes, and user/assistant messages in one-shot `--record` mode.
 //!
 //! Sensitive text is redacted on a best-effort basis before writing: API keys
 //! and similar secret patterns are removed by `redact_secrets`. Recordings can

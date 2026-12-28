@@ -179,24 +179,24 @@ pub struct RawUsage {
 }
 
 impl RawUsage {
-    /// Convert the wire usage object into a `TokenUsage`. An all-zero/empty
-    /// usage object (some providers emit `"usage": {}` on streamed responses)
-    /// is treated as absent (`None`) so callers fall back to estimates.
+    /// Convert the wire usage object into a `TokenUsage`. A usage object with
+    /// zero/missing prompt and completion counts (including an all-zero
+    /// `"usage": {}` or one that only reports `total_tokens`) is treated as
+    /// absent (`None`) so callers fall back to estimates instead of
+    /// displaying 0 tokens / 0%. When prompt/completion are present, the total
+    /// is kept coherent as `max(reported total, prompt + completion)`.
     fn to_usage(&self) -> Option<TokenUsage> {
         let p = self.prompt_tokens.unwrap_or(0);
         let c = self.completion_tokens.unwrap_or(0);
-        let derived = p + c;
-        let reported = self.total_tokens.unwrap_or(0);
-        let total = reported.max(derived);
-        if p == 0 && c == 0 && total == 0 {
-            None
-        } else {
-            Some(TokenUsage {
-                prompt_tokens: p,
-                completion_tokens: c,
-                total_tokens: total,
-            })
+        if p == 0 && c == 0 {
+            return None;
         }
+        let total = self.total_tokens.unwrap_or(0).max(p + c);
+        Some(TokenUsage {
+            prompt_tokens: p,
+            completion_tokens: c,
+            total_tokens: total,
+        })
     }
 }
 
@@ -342,8 +342,9 @@ fn compute_retry_delay(
 }
 
 /// Parse a `Retry-After` header value: either delta-seconds or an HTTP-date
-/// (IMF-fixdate / RFC 2822). Returns the wait duration relative to `now`; a
-/// date in the past yields zero.
+/// (IMF-fixdate / RFC 2822, plus the obsolete RFC 850 and asctime formats).
+/// All dates are treated as UTC. Returns the wait duration relative to `now`;
+/// a date in the past yields zero.
 fn parse_retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
     let value = value.trim();
     if value.is_empty() {
@@ -352,10 +353,25 @@ fn parse_retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<
     if let Ok(secs) = value.parse::<u64>() {
         return Some(Duration::from_secs(secs));
     }
+    // RFC 850 dates carry a trailing " GMT" that the chrono format omits.
+    let value_no_gmt = value
+        .strip_suffix(" GMT")
+        .or_else(|| value.strip_suffix(" gmt"))
+        .unwrap_or(value);
     let target = chrono::DateTime::parse_from_rfc2822(value)
         .map(|dt| dt.with_timezone(&chrono::Utc))
         .or_else(|_| {
             chrono::NaiveDateTime::parse_from_str(value, "%a, %d %b %Y %H:%M:%S")
+                .map(|ndt| ndt.and_utc())
+        })
+        // Obsolete RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT".
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(value_no_gmt, "%A, %d-%b-%y %H:%M:%S")
+                .map(|ndt| ndt.and_utc())
+        })
+        // Obsolete asctime: "Sun Nov  6 08:49:37 1994".
+        .or_else(|_| {
+            chrono::NaiveDateTime::parse_from_str(value, "%a %b %e %H:%M:%S %Y")
                 .map(|ndt| ndt.and_utc())
         })
         .ok()?;
@@ -544,6 +560,10 @@ const SUCCESS_FINISH_REASONS: &[&str] = &["stop", "tool_calls", "function_call"]
 
 impl StreamAccumulator {
     /// Process one complete SSE line (without trailing newline).
+    ///
+    /// Each `data:` line is processed independently (no multi-line data
+    /// accumulation); the providers/models targeted here emit single-line JSON
+    /// payloads. Line endings are trimmed, so `\r\n` works.
     fn process_line<F>(&mut self, line: &str, on_token: &mut F) -> Result<()>
     where
         F: FnMut(&str),
@@ -1227,6 +1247,24 @@ mod tests {
         .unwrap();
         assert!(u.to_usage().is_none());
 
+        // Zero/missing prompt+completion -> None even when total is reported,
+        // so callers estimate instead of showing 0 tokens / 0%.
+        let u: RawUsage = serde_json::from_str(
+            r#"{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 42}"#,
+        )
+        .unwrap();
+        assert!(u.to_usage().is_none());
+        let u: RawUsage = serde_json::from_str(r#"{"total_tokens": 42}"#).unwrap();
+        assert!(u.to_usage().is_none());
+
+        // Reported total larger than prompt+completion is preserved.
+        let u: RawUsage = serde_json::from_str(
+            r#"{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 20}"#,
+        )
+        .unwrap();
+        let t = u.to_usage().unwrap();
+        assert_eq!(t.total_tokens, 20);
+
         // ChatResponse without usage field -> None
         let resp: ChatResponse =
             serde_json::from_str(r#"{"choices": [{"message": {"content": "hi"}}]}"#).unwrap();
@@ -1315,6 +1353,36 @@ mod tests {
         );
         assert_eq!(parse_retry_after("", now), None);
         assert_eq!(parse_retry_after("not-a-date", now), None);
+    }
+
+    #[test]
+    fn parse_retry_after_obsolete_http_dates() {
+        let now = chrono::DateTime::parse_from_rfc3339("1994-11-06T08:48:37Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        // RFC 850 (obsolete two-digit year + GMT suffix).
+        assert_eq!(
+            parse_retry_after("Sunday, 06-Nov-94 08:49:37 GMT", now),
+            Some(Duration::from_secs(60))
+        );
+        // asctime (obsolete, space-padded day, no zone).
+        assert_eq!(
+            parse_retry_after("Sun Nov  6 08:49:37 1994", now),
+            Some(Duration::from_secs(60))
+        );
+        // asctime with a double-digit day.
+        let now2 = chrono::DateTime::parse_from_rfc3339("1994-11-16T08:49:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            parse_retry_after("Wed Nov 16 08:49:37 1994", now2),
+            Some(Duration::from_secs(37))
+        );
+        // Obsolete date in the past -> immediate retry.
+        assert_eq!(
+            parse_retry_after("Sunday, 06-Nov-94 08:49:37 GMT", now2),
+            Some(Duration::ZERO)
+        );
     }
 
     #[test]

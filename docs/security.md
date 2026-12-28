@@ -46,8 +46,8 @@ it). The sandbox restricts:
 
 | Capability | Enforced? | Notes |
 |---|---|---|
-| File reads | ✅ | Only `security.allowed_paths` (default: current working directory) plus system dirs (`/usr`, `/bin`, `/lib` …); `/proc` is deliberately not readable |
-| File writes | ✅ | Only `security.allowed_paths`, **not** system dirs |
+| File reads | ✅ | Only `security.allowed_paths` (default: current working directory), scratch dirs (`/tmp`, `/var/tmp`), curated device nodes, plus system dirs (`/usr`, `/bin`, `/lib` …); `/proc` is deliberately not readable |
+| File writes | ✅ | Only `security.allowed_paths`, scratch dirs (`/tmp`, `/var/tmp`), and curated device nodes; **not** system dirs |
 | Pathname Unix sockets | ✅ (ABI V9+) | Requires Landlock ABI V9 (`ResolveUnix`); sockets inside allowed/scratch paths are denied too. Older ABIs do not enforce this layer. |
 | TCP egress / bind | ✅ (ABI V4+) | `AccessNet` bind/connect are handled with no port rules, denying all TCP networking on kernels with ABI V4+ |
 | Abstract sockets / signals | ✅ (ABI V6+) | `Scope` denies abstract Unix-socket connects and signals sent outside the sandbox domain on ABI V6+ |
@@ -127,9 +127,12 @@ note this puts the token in request URLs/logs. The frontend stores the token
 in `localStorage` and offers a “🔑” button to set/change it.
 
 The server validates `Host`, `Origin`, and `Sec-Fetch-Site` on every request
-to protect against DNS rebinding and cross-site requests. `GET /` (the HTML
-page) is unauthenticated — it is public content; all agent-driving calls are
-under `/api/*`.
+to protect against DNS rebinding and cross-site requests. State-changing
+methods (`POST`/`PUT`/`PATCH`/`DELETE`) must also carry a same-origin `Origin`,
+`Sec-Fetch-Site: same-origin|none`, or an `application/json` `Content-Type`
+(cross-origin JSON triggers a CORS preflight); otherwise the request is
+rejected with 403. `GET /` (the HTML page) is unauthenticated — it is public
+content; all agent-driving calls are under `/api/*`.
 
 ## Secrets handling
 
@@ -142,8 +145,13 @@ under `/api/*`.
   stripped from such requests.
 - Project overlays are untrusted by default: config, SOUL, memories,
   knowledge, and skills are only loaded when the overlay's canonical path is
-  in global `security.trusted_overlay_paths`; symlinked/oversized overlay
+  in global `security.trusted_overlay_paths`; overlay files are opened with
+  `O_NOFOLLOW`/bounded same-descriptor reads, and symlinked/oversized overlay
   files are skipped.
+- Memory and knowledge prompt layers are character-bounded so repeated
+  summarization or large entries cannot grow the system prompt without limit.
+  Knowledge saves merge concurrent global changes under an advisory lock;
+  memory writes are serialized under the same store lock.
 - Secret redaction (best-effort) is applied by the recorder and activity log;
   the activity log redacts tool arguments/results/errors before writing.
 - Tool output is *not* redacted before being re-injected into the prompt —
@@ -196,10 +204,13 @@ response-header timeout plus the 120s per-chunk cap.
 `exec_command` has a 30-second execution cap, captures at most 64 KiB per
 output stream (draining excess so the child cannot block on a full pipe), and
 on Unix runs in its own process group that is killed on timeout and after the
-shell exits so background descendants do not linger. API requests have a 15s
-connect timeout, a 120s streaming response-header timeout, non-streaming calls
-a 5-minute total deadline, and each streaming chunk a 120s cap. TCP egress
-restrictions depend on Landlock ABI V4+ (see table above).
+shell exits so background descendants do not linger. Stdio MCP servers are
+also spawned in their own Unix process group (killed on terminate/drop), read
+responses through a 4 MiB line cap, cap extracted tool-result text at 10 MiB,
+and count failed reconnect attempts toward the maximum restart budget. API
+requests have a 15s connect timeout, a 120s streaming response-header timeout,
+non-streaming calls a 5-minute total deadline, and each streaming chunk a 120s
+cap. TCP egress restrictions depend on Landlock ABI V4+ (see table above).
 
 ## Token estimation
 
