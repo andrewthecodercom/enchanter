@@ -4,7 +4,7 @@ A focused AI agent harness. Single Rust binary, any OpenAI-compatible provider, 
 
 Reads your SOUL, loads your memory, finds your skills, talks to your model. Nothing more.
 
-**[Full documentation →](https://andrewthecoder.com/projects/enchanter)** · **[Changelog](CHANGELOG.md)** · **Latest release: [v0.9.2](https://github.com/andrewthecodercom/enchanter/releases/tag/v0.9.2)**
+**[Full documentation →](https://andrewthecoder.com/projects/enchanter)** · **[Changelog](CHANGELOG.md)** · **Latest release: [v0.9.3](https://github.com/andrewthecodercom/enchanter/releases/tag/v0.9.3)**
 
 ## Setup
 

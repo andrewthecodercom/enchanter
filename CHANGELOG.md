@@ -5,6 +5,37 @@ All notable changes to enchanter are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.3] - 2026-12-27
+
+Hotfix release from the v0.9.2 follow-up code review.
+
+### Fixed
+- **Landlock capability detection:** probe filesystem, network, scope, and
+  ResolveUnix features independently instead of inferring from one ABI number,
+  fixing `exec_command` failures on Landlock ABI V3/V5 kernels.
+- **Live prompt refresh:** memory/knowledge tool writes now refresh the system
+  prompt immediately, even when memory summarization is not triggered.
+- **Web stop/error recovery:** `/api/stop`, turn errors, and spawn failures
+  resume the same session from disk instead of silently replacing it with a
+  fresh session.
+- **Daemon completion:** `chat_via_daemon` requires an explicit `Event::Done`;
+  premature EOF exits non-zero instead of returning partial output as success.
+- **Model switching:** `/model <bare-name>` preserves the current provider's
+  base URL, API key, headers, and context window.
+- **Exec output drains:** bounded drain joins after process-group kill prevent
+  hangs when escaped descendants (e.g. `setsid`) keep pipes open.
+- **Secret redaction:** JSON-quoted keys/values and Basic/Digest authorization
+  headers are now redacted in recordings/activity logs.
+- **Credential guards:** wizard interactive and `config --set` flows clear old
+  API keys and credential headers on endpoint changes; URL userinfo/credential
+  query parameters count as credentials for plaintext HTTP refusal.
+- **Bounded bodies:** API error bodies, non-streaming responses, `/models`
+  responses, and SSE line buffers are size-capped; zero context sizes are
+  ignored.
+- **Home scaffold:** partial `~/.enchanter` directories are repaired with
+  missing SOUL/config/subdirs and tightened permissions without overwriting
+  existing files; wizard-seeded memory files and `daemon.pid` are owner-only.
+
 ## [0.9.2] - 2026-12-27
 
 Security hardening, web lifecycle fixes, and memory data-loss fixes from the
@@ -306,7 +337,8 @@ a round of critical-bug fixes and cleanup.
 
 ---
 
-[Unreleased]: https://github.com/andrewthecodercom/enchanter/compare/v0.9.2...HEAD
+[Unreleased]: https://github.com/andrewthecodercom/enchanter/compare/v0.9.3...HEAD
+[0.9.3]: https://github.com/andrewthecodercom/enchanter/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/andrewthecodercom/enchanter/compare/v0.9.1...v0.9.2
 [0.8.0]: https://github.com/andrewthecodercom/enchanter/compare/v0.9.1...v0.8.0
 [0.9.1]: https://github.com/andrewthecodercom/enchanter/compare/v0.4.3...v0.9.1
